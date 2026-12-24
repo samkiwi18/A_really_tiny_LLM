@@ -16,7 +16,7 @@ projections scaled by 1/sqrt(2·n_layer), KV-cache for generation.
 - [x] Phase 1 — model and tests (`model.py`, `tests/`)
 - [x] Phase 2 — TinyStories data and BPE tokenizer (`data.py`)
 - [x] Phase 3 — `tiny` training (`train.py`): code and notebook cells ready
-- [ ] Phase 4 — generation and evaluation (`sample.py`)
+- [x] Phase 4 — generation and export (`sample.py`, `export.py`)
 - [ ] Phase 5 — FineWeb-Edu shards, `small` training, HellaSwag (`eval_hellaswag.py`)
 
 ## Usage
@@ -86,6 +86,31 @@ The micro-batch is chosen from the GPU memory; override it with `--micro-batch`.
 - MFU uses the dense bf16 peak of the detected GPU (A100 312, L4 121, RTX PRO 6000 Blackwell Server Edition 480,
   H100 989, T4 65 fp16 TFLOPS); for other GPUs pass `--peak-tflops`.
 
+## Generation
+
+```bash
+python sample.py --run-dir RUN --data-dir DATA --prompt "Once upon a time" --num-samples 2 --seed 0
+python sample.py --run-dir RUN --data-dir DATA                       # interactive (also with --interactive)
+python sample.py --ckpt RUN/ckpt_decay_XXXXXXX.pt --data-dir DATA --prompt "Tom and Sue"
+python sample.py --compare RUN/ckpt_*.pt --data-dir DATA --seed 0     # same prompt and seed, ordered by step
+python sample.py --ckpt EXPORT --prompt "Once upon a time"            # exported folder, tokenizer included
+```
+
+Options: `--max-new-tokens` (300), `--temperature` (0.8), `--top-k` (50, `0` disables), `--top-p` (off),
+`--num-samples` (1), `--seed` (random, printed), `--device cpu`, `--no-stream`.
+Interactive commands: `:temp X`, `:topk N|off`, `:topp P|off`, `:max N`, `:n N`, `:seed N`, `:show`, `:help`, `:quit`.
+The prompt is prefixed with `<|endoftext|>` as in training and each sample stops at the first `<|endoftext|>`.
+On GPUs with compute capability 8.0 or higher generation runs under bf16 autocast, elsewhere in float32.
+
+## Export
+
+```bash
+python export.py --run-dir RUN --data-dir DATA --out EXPORT     # or --ckpt FILE
+```
+
+`EXPORT` then holds `model.safetensors` (weights only; the tied output projection is stored once as
+`tok_emb.weight`), `config.json` and the tokenizer files, and does not depend on the training checkpoints.
+
 ## Repository layout
 
 - `model.py` — `ModelConfig` dataclass, presets (`tiny`, `small`) and the `GPT` model.
@@ -97,6 +122,9 @@ The micro-batch is chosen from the GPU memory; override it with `--micro-batch`.
   fallback, gradient accumulation, AdamW, WSD schedule, CSV logging, periodic evaluation and sampling, checkpoints.
 - `plot.py` — loss, learning rate, gradient norm and throughput curves from a run's CSV logs.
 - `tests/test_train.py` — WSD schedule, micro-batch choice, GPU peak table, bit-exact resume on CPU.
+- `sample.py` — streaming generation (temperature, top-k, top-p), interactive mode and checkpoint comparison.
+- `export.py` — weights-only export (`model.safetensors`, `config.json`, tokenizer files).
+- `tests/test_sample.py` — streaming, top-p, stop at `<|endoftext|>`, commands, export round trip.
 - `notebooks/colab.ipynb` — Colab driver notebook (explanations in Italian).
 
 ## Acknowledgements

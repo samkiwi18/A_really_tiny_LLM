@@ -220,7 +220,14 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
-                 use_cache: bool = True, generator: torch.Generator | None = None):
+                 use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None):
+        for next_tok in self.generate_stream(idx, max_new_tokens, temperature, top_k, use_cache, generator, top_p):
+            idx = torch.cat([idx, next_tok], dim=1)
+        return idx
+
+    @torch.no_grad()
+    def generate_stream(self, idx, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
+                        use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None):
         block = self.cfg.block_size
         refill = max(1, block // 2)
 
@@ -231,14 +238,15 @@ class GPT(nn.Module):
 
         def sample(logits):
             logits = mask_padded_vocab(logits, self.cfg.real_vocab_size)
-            return sample_next(logits, temperature, top_k, generator)
+            return sample_next(logits, temperature, top_k, generator, top_p=top_p)
 
         logits, cache = prefill(idx[:, -block:])
         for step in range(max_new_tokens):
             next_tok = sample(logits)
-            idx = torch.cat([idx, next_tok], dim=1)
+            yield next_tok
             if step == max_new_tokens - 1:
-                break
+                return
+            idx = torch.cat([idx, next_tok], dim=1)
             if not use_cache:
                 logits, _ = prefill(idx[:, -block:])
             elif cache.pos >= block:
@@ -246,7 +254,6 @@ class GPT(nn.Module):
             else:
                 logits, _ = self(next_tok, cache=cache)
                 logits = logits[:, -1]
-        return idx
 
 
 def mask_padded_vocab(logits, real_vocab_size: int):
@@ -257,7 +264,7 @@ def mask_padded_vocab(logits, real_vocab_size: int):
     return logits
 
 
-def sample_next(logits, temperature: float, top_k: int | None, generator=None):
+def sample_next(logits, temperature: float, top_k: int | None, generator=None, top_p: float | None = None):
     logits = logits.float()
     if temperature <= 0:
         return logits.argmax(dim=-1, keepdim=True)
@@ -265,5 +272,11 @@ def sample_next(logits, temperature: float, top_k: int | None, generator=None):
     if top_k is not None and top_k < logits.size(-1):
         kth = torch.topk(logits, top_k, dim=-1).values[:, [-1]]
         logits = logits.masked_fill(logits < kth, float("-inf"))
+    if top_p is not None and top_p < 1.0:
+        sorted_logits, order = torch.sort(logits, dim=-1, descending=True)
+        sorted_probs = F.softmax(sorted_logits, dim=-1)
+        outside = sorted_probs.cumsum(dim=-1) - sorted_probs > top_p
+        sorted_logits = sorted_logits.masked_fill(outside, float("-inf"))
+        logits = torch.full_like(logits, float("-inf")).scatter(-1, order, sorted_logits)
     probs = F.softmax(logits, dim=-1)
     return torch.multinomial(probs, num_samples=1, generator=generator)
