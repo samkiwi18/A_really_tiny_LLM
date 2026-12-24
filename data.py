@@ -174,7 +174,8 @@ def shard_files(data_dir: str | Path, split: str) -> list[Path]:
 def stage_shards(src_dir: str | Path, dst_dir: str | Path) -> Path:
     src_dir, dst_dir = Path(src_dir), Path(dst_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    files = sorted(src_dir.glob("*.bin")) + [p for p in (src_dir / "meta.json", src_dir / "tokenizer.json") if p.exists()]
+    extras = ("meta.json", "tokenizer.json", "tokenizer_meta.json")
+    files = sorted(src_dir.glob("*.bin")) + [src_dir / n for n in extras if (src_dir / n).exists()]
     t0, copied = time.time(), 0
     for src in files:
         dst = dst_dir / src.name
@@ -266,7 +267,10 @@ def cmd_tokenizer(args):
     t0 = time.time()
     tok = train_bpe(iter_docs(args.dataset, "train", max_docs=args.max_docs), args.vocab_size,
                     out / "tokenizer.json", length=args.max_docs)
-    print(f"trained BPE with {tok.vocab_size} tokens in {time.time() - t0:.0f}s, eot id {tok.eot_id}")
+    write_json(out / "tokenizer_meta.json", {"dataset": args.dataset, "vocab_size": tok.vocab_size,
+                                             "train_docs": args.max_docs, "eot_id": tok.eot_id})
+    docs = "all" if args.max_docs is None else f"{args.max_docs:,}"
+    print(f"trained BPE with {tok.vocab_size} tokens on {docs} documents in {time.time() - t0:.0f}s, eot id {tok.eot_id}")
     sample = "Once upon a time, there was a little girl named Lily."
     ids = tok.encode(sample)
     print(f"{len(ids)} tokens: {[tok.decode([i]) for i in ids]}")
@@ -311,6 +315,10 @@ def cmd_info(args):
     d = Path(args.dir)
     meta = read_json(d / "meta.json", {})
     print(json.dumps(meta, indent=2))
+    tok_meta = read_json(d / "tokenizer_meta.json")
+    if tok_meta:
+        print(f"tokenizer: {tok_meta['vocab_size']} tokens trained on "
+              f"{'all' if tok_meta['train_docs'] is None else format(tok_meta['train_docs'], ',')} documents")
     for split in ("train", "val"):
         state = read_json(d / f"{split}_state.json")
         if not state:
@@ -364,7 +372,7 @@ def main():
     t.add_argument("--dataset", default="tinystories", choices=DATASETS)
     t.add_argument("--out", required=True)
     t.add_argument("--vocab-size", type=int, default=8192)
-    t.add_argument("--max-docs", type=int, default=None)
+    t.add_argument("--max-docs", type=int, default=None, help="train on the first N documents (default: all)")
     t.add_argument("--force", action="store_true", help="retrain even if tokenizer.json exists")
     t.set_defaults(fn=cmd_tokenizer)
 

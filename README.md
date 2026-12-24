@@ -32,13 +32,35 @@ python -m venv .venv && .venv/bin/pip install torch -r requirements.txt
 
 1. Open `notebooks/colab.ipynb` in Colab (e.g. *File → Open notebook → GitHub*) and select an A100 runtime.
 2. The setup cells mount Google Drive, clone this repository into `/content/llm` and install the dependencies.
-   For a private repository, store a GitHub token in the Colab secrets as `GITHUB_TOKEN`.
+   The repository is private, so the clone needs a read-only GitHub token stored in the Colab secrets
+   (see below).
 3. Only data shards, checkpoints and logs are written to Drive, under `MyDrive/llm`.
+
+#### Read-only GitHub token for Colab
+
+Create a fine-grained personal access token that can only read this repository:
+
+1. On GitHub, open *Settings → Developer settings → Personal access tokens → Fine-grained tokens*
+   and click *Generate new token*.
+2. Give it a name (e.g. `colab-llm-read`) and an expiration date.
+3. *Resource owner*: your account. *Repository access*: **Only select repositories** → `llm`.
+4. *Permissions → Repository permissions*: set **Contents** to **Read-only**
+   (*Metadata: Read-only* is added automatically). Leave every other permission at *No access*.
+5. Click *Generate token* and copy it: GitHub shows it only once.
+
+Add it to Colab:
+
+1. In the notebook, open the *Secrets* panel (key icon in the left sidebar).
+2. *Add new secret*: name `GITHUB_TOKEN`, value the token.
+3. Turn on *Notebook access* for the secret, so `google.colab.userdata.get("GITHUB_TOKEN")` can read it.
+
+The setup cell uses the token only to build the clone URL; it is never printed or written to Drive.
+When the token expires, generate a new one and update the secret.
 
 ## Data preparation
 
 ```bash
-python data.py tokenizer --dataset tinystories --out DIR [--max-docs N]   # train the 8192-token BPE
+python data.py tokenizer --dataset tinystories --out DIR --max-docs 300000  # 8192-token BPE on the first N stories
 python data.py prepare   --dataset tinystories --out DIR [--max-docs N]   # write val_*.bin / train_*.bin
 python data.py info      --dir DIR                                        # shards, documents, tokens
 python data.py check     --dir DIR                                        # round trip + decoded examples
