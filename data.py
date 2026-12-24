@@ -1,8 +1,11 @@
 import argparse
 import json
 import os
+import queue
 import shutil
+import threading
 import time
+from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
 
@@ -11,12 +14,17 @@ import torch
 
 EOT = "<|endoftext|>"
 SHARD_TOKENS = 100_000_000
+READ_TIMEOUT = 300.0
+os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
 
 DATASETS = {
     "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text", tokenizer="bpe",
-                        splits={"train": "train", "val": "validation"}, holdout_docs=None),
+                        splits={"train": "train", "val": "validation"}, holdout_docs=None,
+                        files={"train": "data/train-*.parquet", "val": "data/validation-*.parquet"}),
     "fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", text="text", tokenizer="gpt2",
-                        splits={"train": "train", "val": "train"}, holdout_docs=10_000),
+                        splits={"train": "train", "val": "train"}, holdout_docs=10_000,
+                        files={"train": "sample/10BT/*.parquet", "val": "sample/10BT/*.parquet"}),
 }
 
 
@@ -96,17 +104,85 @@ def split_range(spec: dict, split: str, max_docs: int | None) -> tuple[int, int 
     return offset, limit
 
 
-def iter_docs(dataset: str, split: str, start: int = 0, max_docs: int | None = None):
+def hub_files(spec: dict, split: str) -> list[str]:
+    from huggingface_hub import HfApi
+    files = HfApi().list_repo_files(spec["path"], repo_type="dataset")
+    found = sorted(f for f in files if fnmatch(f, spec["files"][split]))
+    if not found:
+        raise FileNotFoundError(f"no file matching {spec['files'][split]} in {spec['path']}")
+    return found
+
+
+def iter_parquet(spec: dict, split: str, skip: int, limit: int | None):
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+    for name in hub_files(spec, split):
+        if limit is not None and limit <= 0:
+            return
+        pf = pq.ParquetFile(hf_hub_download(spec["path"], name, repo_type="dataset"))
+        if skip >= pf.metadata.num_rows:
+            skip -= pf.metadata.num_rows
+            continue
+        for batch in pf.iter_batches(batch_size=1024, columns=[spec["text"]]):
+            texts = batch.column(0).to_pylist()[skip:]
+            skip = max(0, skip - batch.num_rows)
+            if limit is not None:
+                texts = texts[:limit]
+                limit -= len(texts)
+            yield from texts
+            if limit is not None and limit <= 0:
+                return
+
+
+def iter_stream(spec: dict, split: str, skip: int, limit: int | None):
     from datasets import load_dataset
-    spec = DATASETS[dataset]
-    offset, limit = split_range(spec, split, max_docs)
     ds = load_dataset(spec["path"], name=spec["name"], split=spec["splits"][split], streaming=True)
-    if offset + start:
-        ds = ds.skip(offset + start)
+    if skip:
+        ds = ds.skip(skip)
     if limit is not None:
-        ds = ds.take(max(0, limit - start))
+        ds = ds.take(limit)
     for row in ds:
         yield row[spec["text"]]
+
+
+def with_timeout(iterable, timeout: float | None):
+    if not timeout:
+        yield from iterable
+        return
+    q = queue.Queue(maxsize=4096)
+
+    def produce():
+        try:
+            for item in iterable:
+                q.put(("item", item))
+            q.put(("end", None))
+        except BaseException as e:
+            q.put(("error", e))
+
+    threading.Thread(target=produce, daemon=True).start()
+    while True:
+        try:
+            kind, value = q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"no data received for {timeout:.0f}s") from None
+        if kind == "end":
+            return
+        if kind == "error":
+            raise value
+        yield value
+
+
+def iter_docs(dataset: str, split: str, start: int = 0, max_docs: int | None = None,
+              source: str = "auto", timeout: float | None = READ_TIMEOUT):
+    """Documents of a split. Bounded reads download whole parquet files; unbounded ones stream."""
+    spec = DATASETS[dataset]
+    offset, limit = split_range(spec, split, max_docs)
+    if limit is not None:
+        limit = max(0, limit - start)
+    if source == "auto":
+        source = "stream" if limit is None else "parquet"
+    reader = iter_parquet if source == "parquet" else iter_stream
+    yield from with_timeout(reader(spec, split, offset + start, limit), timeout)
 
 
 def batched(iterable, n: int):
@@ -265,7 +341,8 @@ def cmd_tokenizer(args):
     if args.force and shard_files(out, "train") + shard_files(out, "val"):
         raise SystemExit(f"{out} already holds shards encoded with the current tokenizer: delete them first")
     t0 = time.time()
-    tok = train_bpe(iter_docs(args.dataset, "train", max_docs=args.max_docs), args.vocab_size,
+    tok = train_bpe(iter_docs(args.dataset, "train", max_docs=args.max_docs, source=args.source,
+                              timeout=args.timeout), args.vocab_size,
                     out / "tokenizer.json", length=args.max_docs)
     write_json(out / "tokenizer_meta.json", {"dataset": args.dataset, "vocab_size": tok.vocab_size,
                                              "train_docs": args.max_docs, "eot_id": tok.eot_id})
@@ -296,7 +373,8 @@ def cmd_prepare(args):
         max_docs = args.max_docs if split == "train" else args.max_val_docs
         for attempt in range(args.retries + 1):
             try:
-                prepare_split(lambda start: iter_docs(args.dataset, split, start, max_docs), tok, out, split,
+                prepare_split(lambda start: iter_docs(args.dataset, split, start, max_docs, args.source,
+                                                      args.timeout), tok, out, split,
                               args.shard_tokens, args.batch_docs)
                 break
             except Exception as e:
@@ -340,7 +418,7 @@ def cmd_check(args):
     if not meta:
         raise SystemExit(f"{d} has no meta.json: run the prepare command first")
     tok = Tokenizer.from_data_dir(d)
-    docs = list(iter_docs(meta["dataset"], "val", max_docs=args.docs))
+    docs = list(iter_docs(meta["dataset"], "val", max_docs=args.docs, source=args.source, timeout=args.timeout))
     encoded = tok.encode_batch(docs)
     bad = [i for i, (text, ids) in enumerate(zip(docs, encoded)) if tok.decode(ids) != text.replace(EOT, "")]
     n_tokens, n_chars = sum(map(len, encoded)), sum(map(len, docs))
@@ -364,6 +442,13 @@ def cmd_check(args):
     print("\nfirst 30 tokens split:", [tok.decode([i]) for i in first])
 
 
+def add_source_args(p):
+    p.add_argument("--source", default="auto", choices=["auto", "parquet", "stream"],
+                   help="auto: download parquet files for bounded reads (--max-docs), stream otherwise")
+    p.add_argument("--timeout", type=float, default=READ_TIMEOUT,
+                   help="seconds without a new document before the read is abandoned and retried (0: none)")
+
+
 def main():
     p = argparse.ArgumentParser(description="Dataset preparation: BPE training, sharded tokenization, staging.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -374,6 +459,7 @@ def main():
     t.add_argument("--vocab-size", type=int, default=8192)
     t.add_argument("--max-docs", type=int, default=None, help="train on the first N documents (default: all)")
     t.add_argument("--force", action="store_true", help="retrain even if tokenizer.json exists")
+    add_source_args(t)
     t.set_defaults(fn=cmd_tokenizer)
 
     r = sub.add_parser("prepare", help="stream, tokenize and write uint16 shards")
@@ -385,6 +471,7 @@ def main():
     r.add_argument("--shard-tokens", type=int, default=SHARD_TOKENS)
     r.add_argument("--batch-docs", type=int, default=1024)
     r.add_argument("--retries", type=int, default=5)
+    add_source_args(r)
     r.set_defaults(fn=cmd_prepare)
 
     s = sub.add_parser("stage", help="copy shards from Drive to local disk")
@@ -400,6 +487,7 @@ def main():
     c.add_argument("--dir", required=True)
     c.add_argument("--docs", type=int, default=1000)
     c.add_argument("--examples", type=int, default=3)
+    add_source_args(c)
     c.set_defaults(fn=cmd_check)
 
     args = p.parse_args()

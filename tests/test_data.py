@@ -143,7 +143,7 @@ def test_cli_prepare_info_check(tokenizer, tmp_path, monkeypatch, capsys):
 
     docs = {"train": make_docs(800, seed=10), "val": make_docs(100, seed=11)}
 
-    def fake_iter_docs(dataset, split, start=0, max_docs=None):
+    def fake_iter_docs(dataset, split, start=0, max_docs=None, source="auto", timeout=None):
         items = docs[split][:max_docs] if max_docs else docs[split]
         yield from items[start:]
 
@@ -152,12 +152,64 @@ def test_cli_prepare_info_check(tokenizer, tmp_path, monkeypatch, capsys):
     out.mkdir()
     (out / "tokenizer.json").write_text(tokenizer._tok.to_str())
     data.cmd_prepare(argparse.Namespace(dataset="tinystories", out=str(out), splits=["val", "train"], max_docs=500,
-                                        max_val_docs=None, shard_tokens=4000, batch_docs=64, retries=0))
+                                        max_val_docs=None, shard_tokens=4000, batch_docs=64, retries=0,
+                                        source="auto", timeout=5.0))
     meta = json.loads((out / "meta.json").read_text())
     assert meta["tokenizer"] == "bpe" and meta["eot_id"] == 0 and meta["max_docs"] == 500
     train_state = json.loads((out / "train_state.json").read_text())
     assert train_state["docs_done"] == 500 and train_state["done"]
-    data.cmd_check(argparse.Namespace(dir=str(out), docs=50, examples=2))
+    data.cmd_check(argparse.Namespace(dir=str(out), docs=50, examples=2, source="auto", timeout=5.0))
     text = capsys.readouterr().out
     assert "round trip: 50/50 documents decode exactly" in text
     assert docs["train"][0] in text
+
+
+def test_with_timeout_passes_items_and_errors():
+    from data import with_timeout
+    assert list(with_timeout(iter(range(5)), 5.0)) == list(range(5))
+
+    def failing():
+        yield 1
+        raise ConnectionError("network down")
+    with pytest.raises(ConnectionError):
+        list(with_timeout(failing(), 5.0))
+
+
+def test_with_timeout_abandons_a_stalled_read():
+    import threading
+    from data import with_timeout
+    release = threading.Event()
+
+    def stalled():
+        yield "first"
+        release.wait()
+        yield "late"
+    it = with_timeout(stalled(), 0.2)
+    assert next(it) == "first"
+    with pytest.raises(TimeoutError):
+        next(it)
+    release.set()
+
+
+def test_iter_docs_from_parquet_files(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import data
+
+    texts = [f"story {i}" for i in range(2500)]
+    files = {}
+    for k, (a, b) in enumerate([(0, 1200), (1200, 2500)]):
+        path = tmp_path / f"train-{k}.parquet"
+        pq.write_table(pa.table({"text": texts[a:b]}), path, row_group_size=300)
+        files[f"data/train-{k}.parquet"] = str(path)
+    downloads = []
+    monkeypatch.setattr(data, "hub_files", lambda spec, split: sorted(files))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", type(sys)("huggingface_hub"))
+    sys.modules["huggingface_hub"].hf_hub_download = lambda repo, name, repo_type: downloads.append(name) or files[name]
+
+    assert list(data.iter_docs("tinystories", "train", max_docs=10)) == texts[:10]
+    assert downloads == ["data/train-0.parquet"]
+    assert list(data.iter_docs("tinystories", "train", start=1100, max_docs=1500)) == texts[1100:1500]
+    assert list(data.iter_docs("tinystories", "train", start=5, max_docs=None, source="parquet")) == texts[5:]
+    assert list(data.iter_docs("fineweb-edu", "val", max_docs=None, source="parquet")) == texts[:10_000]
+    assert list(data.iter_docs("tinystories", "train", start=1300, max_docs=1300)) == []

@@ -57,6 +57,10 @@ Add it to Colab:
 The setup cell uses the token only to build the clone URL; it is never printed or written to Drive.
 When the token expires, generate a new one and update the secret.
 
+Optionally, add a Hugging Face access token (read permission, from huggingface.co → *Settings* → *Access Tokens*)
+as a secret named `HF_TOKEN` with *Notebook access*: the setup cell exports it, so downloads from the Hub are
+authenticated and get higher rate limits.
+
 ## Data preparation
 
 ```bash
@@ -68,6 +72,10 @@ python data.py stage     --src DIR --dst /content/data/NAME               # copy
 ```
 
 `prepare` is resumable: rerun the same command after an interruption.
+
+Bounded reads (`--max-docs`, the tokenizer subset, `check`) download the needed parquet files with
+`hf_hub_download`; complete splits are streamed. Override with `--source parquet|stream`. If no document arrives
+for `--timeout` seconds (default 300), the read is abandoned and `prepare` resumes from the last complete shard.
 
 ## Training
 
@@ -83,6 +91,8 @@ The micro-batch is chosen from the GPU memory; override it with `--micro-batch`.
 - Rerunning the same command resumes from the latest checkpoint in `RUN`.
 - `ckpt_decay_*.pt` is saved when the decay starts and never deleted. To train longer, resume from it into a
   new run directory with a larger budget: `--resume-from RUN/ckpt_decay_XXXXXXX.pt --run-dir RUN2 --max-tokens 1.5e9`.
+- `--keep-every N` also saves weights-only `snapshot_XXXXXXX.pt` files (no optimizer state) every N steps and
+  never deletes them, for checkpoint comparisons with `sample.py --compare`. They cannot be resumed from.
 - MFU uses the dense bf16 peak of the detected GPU (A100 312, L4 121, RTX PRO 6000 Blackwell Server Edition 480,
   H100 989, T4 65 fp16 TFLOPS); for other GPUs pass `--peak-tflops`.
 
@@ -114,7 +124,7 @@ python export.py --run-dir RUN --data-dir DATA --out EXPORT     # or --ckpt FILE
 ## Repository layout
 
 - `model.py` — `ModelConfig` dataclass, presets (`tiny`, `small`) and the `GPT` model.
-- `data.py` — byte-level BPE training, streaming tokenization into resumable uint16 shards (~100M tokens each),
+- `data.py` — byte-level BPE training, tokenization into resumable uint16 shards (~100M tokens each),
   staging from Drive to local disk and a `np.memmap` batch loader with a resumable position.
 - `tests/test_model.py` — parameter counts, causality, initial loss, single-batch overfit, KV-cache consistency.
 - `tests/test_data.py` — tokenizer round trip, shard contents, resumed preparation, loader shift/epochs/resume.

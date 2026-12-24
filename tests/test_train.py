@@ -122,3 +122,27 @@ def test_resume_from_earlier_checkpoint_needs_new_run_dir(data_dir, tmp_path):
     lrs = {int(r["step"]): float(r["lr"]) for r in rows}
     assert lrs[11] == lrs[14] == pytest.approx(3e-3)
     assert lrs[15] == pytest.approx(2e-3) and lrs[16] == pytest.approx(1e-3)
+
+
+def test_keep_every_saves_permanent_weight_snapshots(data_dir, tmp_path):
+    from sample import load_model
+
+    run = tmp_path / "run"
+    main(train_args(data_dir, run, "--keep-every", "4", "--ckpt-interval-min", "0"))
+    snaps = sorted(p.name for p in run.glob("snapshot_*.pt"))
+    assert snaps == ["snapshot_0000004.pt", "snapshot_0000008.pt", "snapshot_0000012.pt"]
+    assert [(s, perm) for s, perm, _ in list_checkpoints(run)] == [(10, True), (11, False), (12, False)]
+
+    import torch
+    snap = torch.load(run / "snapshot_0000012.pt", weights_only=False)
+    assert "optimizer" not in snap and snap["step"] == 12
+    final = torch.load(run / "ckpt_0000012.pt", weights_only=False)
+    assert all(torch.equal(snap["model"][k], final["model"][k]) for k in final["model"])
+    model, _, info = load_model(run / "snapshot_0000004.pt")
+    assert info["step"] == 4
+
+    with pytest.raises(SystemExit, match="cannot be resumed"):
+        main(train_args(data_dir, tmp_path / "other", "--resume-from", str(run / "snapshot_0000008.pt")))
+    plain = tmp_path / "plain"
+    main(train_args(data_dir, plain))
+    assert not list(plain.glob("snapshot_*.pt"))

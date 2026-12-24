@@ -108,6 +108,14 @@ def save_checkpoint(run_dir: Path, state: dict, permanent: bool, keep_last: int)
     return path
 
 
+def save_snapshot(run_dir: Path, state: dict) -> Path:
+    name = f"snapshot_{state['step']:07d}.pt"
+    tmp = run_dir / (name + ".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, run_dir / name)
+    return run_dir / name
+
+
 def rng_state() -> dict:
     state = {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state()}
     if torch.cuda.is_available():
@@ -245,6 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--ckpt-interval-min", type=float, default=20.0)
     p.add_argument("--keep-last", type=int, default=2)
+    p.add_argument("--keep-every", type=int, default=0,
+                   help="also save a weights-only snapshot_XXXXXXX.pt every N steps, never deleted (0: off)")
     p.add_argument("--halt-at-step", type=int, default=None, help="save a checkpoint and stop at this step")
     p.add_argument("--estimate-tokens", type=float, default=None,
                    help="token budget for the duration estimate (default: --max-tokens)")
@@ -278,6 +288,8 @@ def main(argv=None):
         existing = list_checkpoints(run_dir)
         ckpt_path = existing[-1][2] if existing else None
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False) if ckpt_path else None
+    if ckpt and "optimizer" not in ckpt:
+        raise SystemExit(f"{ckpt_path.name} holds only model weights and cannot be resumed")
     if ckpt and args.resume_from:
         newer = [p.name for s, perm, p in list_checkpoints(run_dir) if not perm and s > ckpt["step"]]
         if newer:
@@ -367,6 +379,13 @@ def main(argv=None):
         print(f"saved {path.name} in {time.time() - t0:.1f}s")
         return time.time() - t0
 
+    def snapshot():
+        t0 = time.time()
+        path = save_snapshot(run_dir, {"model": model.state_dict(), "step": step, "model_config": cfg.to_dict(),
+                                       "train_config": vars(args), "tokens": step * tokens_per_step})
+        print(f"saved {path.name} in {time.time() - t0:.1f}s")
+        return time.time() - t0
+
     def run_eval():
         t0 = time.time()
         val_loss = evaluate(model, val_loader, args.eval_batches, device, amp)
@@ -435,6 +454,8 @@ def main(argv=None):
             extra += e
         if step == schedule.decay_start and schedule.decay_start < max_steps:
             extra += checkpoint(permanent=True)
+        if args.keep_every and step % args.keep_every == 0:
+            extra += snapshot()
         halt = args.halt_at_step is not None and step >= args.halt_at_step
         if step == max_steps or halt or time.time() - last_ckpt >= args.ckpt_interval_min * 60:
             extra += checkpoint()
