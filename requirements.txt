@@ -1,0 +1,6 @@
+numpy
+tiktoken
+tokenizers
+datasets
+matplotlib
+pytest
