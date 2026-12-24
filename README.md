@@ -15,7 +15,7 @@ projections scaled by 1/sqrt(2·n_layer), KV-cache for generation.
 
 - [x] Phase 1 — model and tests (`model.py`, `tests/`)
 - [x] Phase 2 — TinyStories data and BPE tokenizer (`data.py`)
-- [ ] Phase 3 — `tiny` training (`train.py`)
+- [x] Phase 3 — `tiny` training (`train.py`): code and notebook cells ready
 - [ ] Phase 4 — generation and evaluation (`sample.py`)
 - [ ] Phase 5 — FineWeb-Edu shards, `small` training, HellaSwag (`eval_hellaswag.py`)
 
@@ -69,6 +69,23 @@ python data.py stage     --src DIR --dst /content/data/NAME               # copy
 
 `prepare` is resumable: rerun the same command after an interruption.
 
+## Training
+
+```bash
+python train.py --model tiny --data-dir DATA --stage-dir /content/data/tinystories --run-dir RUN
+```
+
+Defaults: ~128k tokens per step (`--batch-tokens 131072`), 0.7B tokens (`--max-tokens`), peak LR 1e-3,
+300 warmup steps, linear decay to 0 over the last 20% of steps (`--decay-frac 0.2`), evaluation every 250 steps
+on 50 validation batches, checkpoints every 20 minutes (`--ckpt-interval-min`), last 2 kept.
+The micro-batch is chosen from the GPU memory; override it with `--micro-batch`.
+
+- Rerunning the same command resumes from the latest checkpoint in `RUN`.
+- `ckpt_decay_*.pt` is saved when the decay starts and never deleted. To train longer, resume from it into a
+  new run directory with a larger budget: `--resume-from RUN/ckpt_decay_XXXXXXX.pt --run-dir RUN2 --max-tokens 1.5e9`.
+- MFU uses the dense bf16 peak of the detected GPU (A100 312, L4 121, RTX PRO 6000 Blackwell Server Edition 480,
+  H100 989, T4 65 fp16 TFLOPS); for other GPUs pass `--peak-tflops`.
+
 ## Repository layout
 
 - `model.py` — `ModelConfig` dataclass, presets (`tiny`, `small`) and the `GPT` model.
@@ -76,6 +93,10 @@ python data.py stage     --src DIR --dst /content/data/NAME               # copy
   staging from Drive to local disk and a `np.memmap` batch loader with a resumable position.
 - `tests/test_model.py` — parameter counts, causality, initial loss, single-batch overfit, KV-cache consistency.
 - `tests/test_data.py` — tokenizer round trip, shard contents, resumed preparation, loader shift/epochs/resume.
+- `train.py` — training loop: bf16 autocast (fp16 + GradScaler on GPUs without bf16), `torch.compile` with eager
+  fallback, gradient accumulation, AdamW, WSD schedule, CSV logging, periodic evaluation and sampling, checkpoints.
+- `plot.py` — loss, learning rate, gradient norm and throughput curves from a run's CSV logs.
+- `tests/test_train.py` — WSD schedule, micro-batch choice, GPU peak table, bit-exact resume on CPU.
 - `notebooks/colab.ipynb` — Colab driver notebook (explanations in Italian).
 
 ## Acknowledgements
