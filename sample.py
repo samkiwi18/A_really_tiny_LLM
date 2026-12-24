@@ -53,13 +53,13 @@ def read_weights(source) -> tuple[dict, ModelConfig, dict]:
         state = load_file(source / "model.safetensors")
         info = {"name": source.name, "path": source, "kind": "export", "step": meta.get("step"),
                 "tokens": meta.get("tokens"), "data_dir": None}
-        return state, ModelConfig(**meta["model"]), info
+        return state, ModelConfig.from_dict(meta["model"]), info
     ckpt = torch.load(source, map_location="cpu", mmap=True, weights_only=False)
     state = {k.removeprefix("_orig_mod."): v for k, v in ckpt["model"].items()}
     train_cfg = ckpt.get("train_config", {})
     info = {"name": source.name, "path": source, "kind": "checkpoint", "step": ckpt["step"],
             "tokens": ckpt.get("tokens"), "data_dir": train_cfg.get("stage_dir") or train_cfg.get("data_dir")}
-    return state, ModelConfig(**ckpt["model_config"]), info
+    return state, ModelConfig.from_dict(ckpt["model_config"]), info
 
 
 def load_model(source, device: str = "cpu"):

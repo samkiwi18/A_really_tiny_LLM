@@ -37,9 +37,10 @@ def test_tokenizer_roundtrip(tokenizer):
     assert tokenizer.eot_id not in tokenizer.encode(f"before {EOT} after")
 
 
-def test_gpt2_tokenizer():
-    tok = Tokenizer("gpt2")
-    assert tok.vocab_size == 50257 and tok.eot_id == 50256
+def test_tokenizer_from_data_dir(tokenizer, tmp_path):
+    (tmp_path / "tokenizer.json").write_text(tokenizer._tok.to_str())
+    tok = Tokenizer.from_data_dir(tmp_path)
+    assert tok.vocab_size == tokenizer.vocab_size and tok.eot_id == 0
     assert tok.decode(tok.encode("Hello world")) == "Hello world"
 
 
@@ -211,5 +212,4 @@ def test_iter_docs_from_parquet_files(tmp_path, monkeypatch):
     assert downloads == ["data/train-0.parquet"]
     assert list(data.iter_docs("tinystories", "train", start=1100, max_docs=1500)) == texts[1100:1500]
     assert list(data.iter_docs("tinystories", "train", start=5, max_docs=None, source="parquet")) == texts[5:]
-    assert list(data.iter_docs("fineweb-edu", "val", max_docs=None, source="parquet")) == texts[:10_000]
     assert list(data.iter_docs("tinystories", "train", start=1300, max_docs=1300)) == []

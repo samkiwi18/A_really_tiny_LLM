@@ -9,3 +9,10 @@ data/
 checkpoints/
 logs/
 out/
+runs/
+export/
+*.safetensors
+*.tmp
+.ipynb_checkpoints/
+dist/
+*.zip

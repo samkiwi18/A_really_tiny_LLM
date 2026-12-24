@@ -36,26 +36,20 @@ def test_wsd_schedule_is_a_function_of_step_only():
 
 
 def test_peak_flops_lookup():
-    assert peak_flops_for("NVIDIA A100-SXM4-40GB") == 312e12
     assert peak_flops_for("NVIDIA L4") == 121e12
-    assert peak_flops_for("NVIDIA RTX PRO 6000 Blackwell Server Edition") == 480e12
-    assert peak_flops_for("Tesla T4") == 65e12
     assert peak_flops_for("NVIDIA L40S") is None
     assert peak_flops_for("Some Unknown GPU") is None
 
 
-@pytest.mark.parametrize("preset, mem_gb, seq_len, global_seqs, expected", [
-    ("tiny", 42.4, 512, 256, 64),
-    ("tiny", 24.1, 512, 256, 32),
-    ("tiny", 15.8, 512, 256, 16),
-    ("tiny", 101.0, 512, 256, 128),
-    ("small", 42.4, 1024, 128, 16),
-    ("small", 24.1, 1024, 128, 8),
-    ("small", 101.0, 1024, 128, 32),
-    ("tiny", 500.0, 512, 256, 256),
+@pytest.mark.parametrize("mem_gb, seq_len, global_seqs, expected", [
+    (42.4, 512, 256, 64),
+    (24.1, 512, 256, 32),
+    (15.8, 512, 256, 16),
+    (101.0, 512, 256, 128),
+    (500.0, 512, 256, 256),
 ])
-def test_choose_micro_batch(preset, mem_gb, seq_len, global_seqs, expected):
-    b = choose_micro_batch(preset, mem_gb * 1e9, seq_len, global_seqs)
+def test_choose_micro_batch(mem_gb, seq_len, global_seqs, expected):
+    b = choose_micro_batch(mem_gb * 1e9, seq_len, global_seqs)
     assert b == expected and global_seqs % b == 0
 
 
@@ -72,8 +66,9 @@ def data_dir(tmp_path_factory):
 
 
 def train_args(data_dir, run_dir, *extra):
+    vocab = json.loads((data_dir / "meta.json").read_text())["vocab_size"]
     return ["--data-dir", str(data_dir), "--run-dir", str(run_dir), "--device", "cpu",
-            "--override", "vocab_size=512", "n_layer=2", "n_head=2", "d_model=64", "block_size=32",
+            "--override", f"vocab_size={vocab}", "n_layer=2", "n_head=2", "d_model=64", "block_size=32",
             "--batch-tokens", "256", "--micro-batch", "4", "--max-steps", "12", "--warmup-steps", "3",
             "--lr", "3e-3", "--log-interval", "1", "--eval-interval", "6", "--eval-batches", "2",
             "--eval-batch-size", "4", "--sample-tokens", "12", *extra]

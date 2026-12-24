@@ -19,12 +19,9 @@ os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
 
 DATASETS = {
-    "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text", tokenizer="bpe",
-                        splits={"train": "train", "val": "validation"}, holdout_docs=None,
+    "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text",
+                        splits={"train": "train", "val": "validation"},
                         files={"train": "data/train-*.parquet", "val": "data/validation-*.parquet"}),
-    "fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", text="text", tokenizer="gpt2",
-                        splits={"train": "train", "val": "train"}, holdout_docs=10_000,
-                        files={"train": "sample/10BT/*.parquet", "val": "sample/10BT/*.parquet"}),
 }
 
 
@@ -39,32 +36,20 @@ def read_json(path: Path, default=None):
 
 
 class Tokenizer:
-    def __init__(self, kind: str, path: str | Path | None = None):
-        self.kind = kind
-        if kind == "gpt2":
-            import tiktoken
-            self._enc = tiktoken.get_encoding("gpt2")
-            self.eot_id = self._enc.eot_token
-            self.vocab_size = self._enc.n_vocab
-        elif kind == "bpe":
-            from tokenizers import Tokenizer as HFTokenizer
-            self._tok = HFTokenizer.from_file(str(path))
-            self.eot_id = self._tok.token_to_id(EOT)
-            self.vocab_size = self._tok.get_vocab_size()
-        else:
-            raise ValueError(f"unknown tokenizer kind {kind!r}")
+    kind = "bpe"
+
+    def __init__(self, path: str | Path):
+        from tokenizers import Tokenizer as HFTokenizer
+        self._tok = HFTokenizer.from_file(str(path))
+        self.eot_id = self._tok.token_to_id(EOT)
+        self.vocab_size = self._tok.get_vocab_size()
 
     @classmethod
     def from_data_dir(cls, data_dir: str | Path) -> "Tokenizer":
-        data_dir = Path(data_dir)
-        meta = read_json(data_dir / "meta.json")
-        kind = meta["tokenizer"] if meta else ("bpe" if (data_dir / "tokenizer.json").exists() else "gpt2")
-        return cls(kind, data_dir / "tokenizer.json" if kind == "bpe" else None)
+        return cls(Path(data_dir) / "tokenizer.json")
 
     def encode_batch(self, texts: list[str]) -> list[list[int]]:
         texts = [t.replace(EOT, "") for t in texts]
-        if self.kind == "gpt2":
-            return self._enc.encode_ordinary_batch(texts, num_threads=os.cpu_count() or 1)
         return [e.ids for e in self._tok.encode_batch(texts, add_special_tokens=False)]
 
     def encode(self, text: str) -> list[int]:
@@ -72,8 +57,6 @@ class Tokenizer:
 
     def decode(self, ids) -> str:
         ids = [int(i) for i in ids]
-        if self.kind == "gpt2":
-            return self._enc.decode([i for i in ids if i < self.vocab_size])
         return self._tok.decode(ids, skip_special_tokens=False)
 
 
@@ -91,17 +74,7 @@ def train_bpe(texts, vocab_size: int, out_path: str | Path, length: int | None =
     )
     tok.train_from_iterator(texts, trainer=trainer, length=length)
     tok.save(str(out_path))
-    return Tokenizer("bpe", out_path)
-
-
-def split_range(spec: dict, split: str, max_docs: int | None) -> tuple[int, int | None]:
-    holdout = spec["holdout_docs"]
-    offset, limit = 0, None
-    if holdout is not None:
-        offset, limit = (0, holdout) if split == "val" else (holdout, None)
-    if max_docs is not None:
-        limit = max_docs if limit is None else min(limit, max_docs)
-    return offset, limit
+    return Tokenizer(out_path)
 
 
 def hub_files(spec: dict, split: str) -> list[str]:
@@ -176,13 +149,11 @@ def iter_docs(dataset: str, split: str, start: int = 0, max_docs: int | None = N
               source: str = "auto", timeout: float | None = READ_TIMEOUT):
     """Documents of a split. Bounded reads download whole parquet files; unbounded ones stream."""
     spec = DATASETS[dataset]
-    offset, limit = split_range(spec, split, max_docs)
-    if limit is not None:
-        limit = max(0, limit - start)
+    limit = None if max_docs is None else max(0, max_docs - start)
     if source == "auto":
         source = "stream" if limit is None else "parquet"
     reader = iter_parquet if source == "parquet" else iter_stream
-    yield from with_timeout(reader(spec, split, offset + start, limit), timeout)
+    yield from with_timeout(reader(spec, split, start, limit), timeout)
 
 
 def batched(iterable, n: int):
@@ -329,13 +300,10 @@ class ShardLoader:
 
 
 def cmd_tokenizer(args):
-    spec = DATASETS[args.dataset]
-    if spec["tokenizer"] != "bpe":
-        raise SystemExit(f"{args.dataset} uses the {spec['tokenizer']} tokenizer, nothing to train")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / "tokenizer.json").exists() and not args.force:
-        tok = Tokenizer("bpe", out / "tokenizer.json")
+        tok = Tokenizer(out / "tokenizer.json")
         print(f"{out / 'tokenizer.json'} already exists ({tok.vocab_size} tokens), keeping it; use --force to retrain")
         return
     if args.force and shard_files(out, "train") + shard_files(out, "val"):
@@ -354,15 +322,11 @@ def cmd_tokenizer(args):
 
 
 def cmd_prepare(args):
-    spec = DATASETS[args.dataset]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    if spec["tokenizer"] == "bpe":
-        if not (out / "tokenizer.json").exists():
-            raise SystemExit(f"missing {out / 'tokenizer.json'}: run the tokenizer command first")
-        tok = Tokenizer("bpe", out / "tokenizer.json")
-    else:
-        tok = Tokenizer(spec["tokenizer"])
+    if not (out / "tokenizer.json").exists():
+        raise SystemExit(f"missing {out / 'tokenizer.json'}: run the tokenizer command first")
+    tok = Tokenizer(out / "tokenizer.json")
     meta = {"dataset": args.dataset, "tokenizer": tok.kind, "vocab_size": tok.vocab_size, "eot_id": tok.eot_id,
             "dtype": "uint16", "shard_tokens": args.shard_tokens, "max_docs": args.max_docs}
     old = read_json(out / "meta.json")

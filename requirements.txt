@@ -1,6 +1,5 @@
 numpy
 safetensors
-tiktoken
 tokenizers>=0.20,<1
 datasets
 matplotlib

@@ -17,16 +17,10 @@ from data import ShardLoader, Tokenizer, shard_files, stage_shards
 from model import GPT, ModelConfig, get_config
 
 PEAK_FLOPS = [
-    (r"RTX PRO 6000.*Server", 480e12),
-    (r"RTX PRO 6000.*Max-Q", 438.9e12),
-    (r"RTX PRO 6000", 503.8e12),
-    (r"H100", 989.4e12),
-    (r"A100", 312e12),
     (r"\bL4\b", 121e12),
-    (r"\bT4\b", 65e12),
 ]
 
-TOKENS_PER_GB = {"tiny": 800, "small": 400}
+TOKENS_PER_GB = 800
 
 
 def peak_flops_for(name: str) -> float | None:
@@ -36,8 +30,8 @@ def peak_flops_for(name: str) -> float | None:
     return None
 
 
-def choose_micro_batch(preset: str, mem_bytes: float, seq_len: int, global_seqs: int) -> int:
-    budget_seqs = TOKENS_PER_GB.get(preset, TOKENS_PER_GB["small"]) * mem_bytes / 1e9 / seq_len
+def choose_micro_batch(mem_bytes: float, seq_len: int, global_seqs: int) -> int:
+    budget_seqs = TOKENS_PER_GB * mem_bytes / 1e9 / seq_len
     b = 1
     while b * 2 <= min(budget_seqs, global_seqs) and global_seqs % (b * 2) == 0:
         b *= 2
@@ -216,7 +210,7 @@ def try_compile(model, batch_shape, device, amp, enabled: bool):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train the GPT model with WSD schedule and resumable checkpoints.")
-    p.add_argument("--model", default="tiny", choices=["tiny", "small"])
+    p.add_argument("--model", default="tiny", choices=["tiny"])
     p.add_argument("--override", nargs="*", default=[], metavar="KEY=VALUE", help="model config overrides")
     p.add_argument("--data-dir", required=True)
     p.add_argument("--stage-dir", default=None, help="copy shards here (local disk) before training")
@@ -297,12 +291,12 @@ def main(argv=None):
                              "use a new --run-dir when resuming from an earlier checkpoint")
 
     if ckpt:
-        cfg = ModelConfig(**ckpt["model_config"])
+        cfg = ModelConfig.from_dict(ckpt["model_config"])
     else:
         cfg = get_config(args.model, **parse_overrides(args.override))
-        if tok.vocab_size < cfg.vocab_size and cfg.real_vocab_size == cfg.vocab_size:
-            cfg.real_vocab_size = tok.vocab_size
-    assert tok.vocab_size <= cfg.vocab_size, f"tokenizer has {tok.vocab_size} tokens, model only {cfg.vocab_size}"
+    if tok.vocab_size != cfg.vocab_size:
+        raise SystemExit(f"the tokenizer has {tok.vocab_size} tokens but the model vocabulary is {cfg.vocab_size}: "
+                         f"pass --override vocab_size={tok.vocab_size}")
     T = cfg.block_size
 
     global_seqs = args.batch_tokens // T
@@ -310,7 +304,7 @@ def main(argv=None):
     if args.micro_batch:
         micro = args.micro_batch
     elif device == "cuda":
-        micro = choose_micro_batch(args.model, dev["mem"], T, global_seqs)
+        micro = choose_micro_batch(dev["mem"], T, global_seqs)
     else:
         micro = min(global_seqs, 4)
     assert global_seqs % micro == 0, f"micro-batch {micro} must divide {global_seqs} sequences per step"
@@ -344,7 +338,7 @@ def main(argv=None):
     print(f"device: {dev['name']} | dtype: {str(dtype).removeprefix('torch.')} | "
           f"peak: {dev['peak'] / 1e12:.1f} TFLOPS" if dev["peak"] else
           f"device: {dev['name']} | dtype: {str(dtype).removeprefix('torch.')} | peak: unknown (MFU not reported)")
-    print(f"model: {n_params / 1e6:.1f}M params | vocab {cfg.vocab_size} (real {cfg.real_vocab_size}) | ctx {T}")
+    print(f"model: {n_params / 1e6:.1f}M params | vocab {cfg.vocab_size} | ctx {T}")
     print(f"batch: {tokens_per_step:,} tokens = {micro} x {T} x {accum} accum | "
           f"steps: {max_steps} ({max_steps * tokens_per_step / 1e9:.3f}B tokens, "
           f"{max_steps * tokens_per_step / train_loader.total_tokens:.2f} epochs)")

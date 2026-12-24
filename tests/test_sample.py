@@ -181,3 +181,28 @@ def test_repl_and_compare(trained_run, data_dir):
     again = compare(ckpts[-1:], data_dir, "Once upon a time", Settings(max_new_tokens=10, seed=5), "cpu", None,
                     out=io.StringIO())
     assert again[0][1] == results[-1][1]
+
+
+def test_package_and_load_pretrained(trained_run, data_dir, tmp_path):
+    import zipfile
+    import pretrained
+    from package_release import package
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        folder = export(trained_run, data_dir, tmp_path / "export")
+    (folder / "tokenizer_meta.json").write_text("{}")
+    zip_a, sha_a = package(folder, tmp_path / "a" / "tinystories-30m-v1.0.zip")
+    zip_b, sha_b = package(folder, tmp_path / "b" / "tinystories-30m-v1.0.zip")
+    assert sha_a == sha_b and len(sha_a) == 64
+    zipfile.ZipFile(zip_a).extractall(tmp_path / "unpacked")
+    unpacked = tmp_path / "unpacked" / "tinystories-30m-v1.0"
+    assert sorted(p.name for p in unpacked.iterdir()) == sorted(
+        ["model.safetensors", "config.json", "tokenizer.json", "tokenizer_meta.json", "meta.json"])
+
+    lm = pretrained.load_model(unpacked, device="cpu")
+    text = lm.generate("Once upon a time", max_new_tokens=20, seed=5)
+    model, _, info = load_model(trained_run, "cpu")
+    tok = load_tokenizer(data_dir, info)
+    ids = generate_one(model, tok, "Once upon a time", Settings(20, 0.8, 50, None, 1, 5), make_generator("cpu", 5), "cpu")
+    assert text == "Once upon a time" + tok.decode(ids)
+    assert lm("Once upon a time", max_new_tokens=20, seed=5) == text
