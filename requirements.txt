@@ -1,6 +1,6 @@
 numpy
 tiktoken
-tokenizers
+tokenizers>=0.20,<1
 datasets
 matplotlib
 pytest
