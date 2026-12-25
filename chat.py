@@ -13,9 +13,8 @@ class ChatFormat:
     eot_id: int
 
     @classmethod
-    def gpt2(cls, system: bool = False, eot_id: int = 50256) -> "ChatFormat":
-        names = ["user", "assistant", "end"] + (["system"] if system else [])
-        return cls({name: GPT2_SPECIAL[name] for name in names}, eot_id)
+    def gpt2(cls, eot_id: int = 50256) -> "ChatFormat":
+        return cls(dict(GPT2_SPECIAL), eot_id)
 
     @classmethod
     def from_meta(cls, meta: dict) -> "ChatFormat | None":
@@ -63,7 +62,9 @@ class ChatFormat:
         """Token ids of a conversation and, for each id, whether it is a training target: the content of the
         assistant messages and their closing <|end|>."""
         self.check(messages)
-        contents = tok.encode_batch([m["content"] for m in messages])
+        return self.assemble(messages, tok.encode_batch([m["content"] for m in messages]))
+
+    def assemble(self, messages: list[dict], contents: list[list[int]]) -> tuple[list[int], list[bool]]:
         ids, target = [self.eot_id], [False]
         for m, content in zip(messages, contents):
             trained = m["role"] == "assistant"
@@ -81,3 +82,17 @@ class ChatFormat:
 def labels(ids: list[int], target: list[bool]) -> tuple[list[int], list[int]]:
     """Inputs and next-token labels, with IGNORE_INDEX where the next token is not a target."""
     return ids[:-1], [t if m else IGNORE_INDEX for t, m in zip(ids[1:], target[1:])]
+
+
+def segments(tok, ids, target) -> list[tuple[str, bool]]:
+    """Decoded runs of consecutive tokens with the same target flag, to show the loss mask."""
+    out, run, flag = [], [], None
+    for i, t in zip(ids, target):
+        if run and bool(t) != flag:
+            out.append((tok.decode(run), flag))
+            run = []
+        run.append(int(i))
+        flag = bool(t)
+    if run:
+        out.append((tok.decode(run), flag))
+    return out

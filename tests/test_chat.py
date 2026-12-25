@@ -36,10 +36,9 @@ def tiny_small(seed=0):
 def test_special_ids_are_padded_rows(fmt):
     cfg = get_config("small")
     ids = sorted(fmt.special)
-    assert ids == [50257, 50258, 50259]
+    assert ids == [50257, 50258, 50259, 50260]
     assert all(cfg.real_vocab_size <= i < cfg.vocab_size for i in ids)
-    assert fmt.real_vocab_size == 50260
-    assert ChatFormat.gpt2(system=True).real_vocab_size == 50261
+    assert fmt.real_vocab_size == 50261 and fmt.has_system
     assert ChatFormat.from_meta({"eot_id": 50256, "chat": fmt.to_meta()}) == fmt
     assert ChatFormat.from_meta({"eot_id": 50256}) is None
 
@@ -68,13 +67,11 @@ def test_special_strings_in_text_are_plain_text(fmt, tok):
 
 def test_system_messages(fmt, tok):
     convo = [{"role": "system", "content": "Be brief."}] + CONVERSATION[:2]
+    ids, target = fmt.render(tok, convo)
+    assert tok.decode(ids).startswith("<|endoftext|><|system|>Be brief.<|end|><|user|>")
+    assert ids[1] == 50260 and not any(target[:ids.index(fmt.id("assistant"))])
     with pytest.raises(ValueError, match="system"):
-        fmt.render(tok, convo)
-    sysfmt = ChatFormat.gpt2(system=True)
-    ids, target = sysfmt.render(tok, convo)
-    assert ids[1] == 50260 and not any(target[:ids.index(sysfmt.id("assistant"))])
-    with pytest.raises(ValueError, match="system"):
-        sysfmt.render(tok, CONVERSATION[:1] + convo[:1])
+        fmt.render(tok, CONVERSATION[:1] + convo[:1])
     with pytest.raises(ValueError, match="role"):
         fmt.render(tok, [{"role": "bot", "content": "x"}])
 
@@ -102,15 +99,15 @@ def test_add_tokens_initialises_new_rows_to_the_mean(fmt):
     logits_before, _ = model(x)
     add_tokens(model, fmt.real_vocab_size)
     w = model.tok_emb.weight
-    assert model.cfg.real_vocab_size == 50260 and model.lm_head.weight is w
-    assert torch.equal(w[:50257], before[:50257]) and torch.equal(w[50260:], before[50260:])
-    assert torch.allclose(w[50257:50260], before[:50257].mean(0).expand(3, -1))
+    assert model.cfg.real_vocab_size == 50261 and model.lm_head.weight is w
+    assert torch.equal(w[:50257], before[:50257]) and torch.equal(w[50261:], before[50261:])
+    assert torch.allclose(w[50257:50261], before[:50257].mean(0).expand(4, -1))
     logits_after, _ = model(x)
     assert torch.equal(logits_before[..., :50257], logits_after[..., :50257])
     masked = mask_padded_vocab(logits_after[:, -1], model.cfg.real_vocab_size)
-    assert torch.isinf(masked[:, 50260:]).all() and torch.isfinite(masked[:, :50260]).all()
+    assert torch.isinf(masked[:, 50261:]).all() and torch.isfinite(masked[:, :50261]).all()
     with pytest.raises(ValueError):
-        add_tokens(model, 50260)
+        add_tokens(model, 50261)
     with pytest.raises(ValueError):
         add_tokens(model, 50305)
 
