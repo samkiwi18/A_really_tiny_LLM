@@ -54,8 +54,9 @@ def gpt2_encoding():
 
 
 class Tokenizer:
-    def __init__(self, kind: str, path: str | Path | None = None):
+    def __init__(self, kind: str, path: str | Path | None = None, special: dict[int, str] | None = None):
         self.kind = kind
+        self.special = dict(special or {})
         if kind == "gpt2":
             self._enc = gpt2_encoding()
             self.eot_id = self._enc.eot_token
@@ -73,7 +74,13 @@ class Tokenizer:
         data_dir = Path(data_dir)
         meta = read_json(data_dir / "meta.json") or {}
         kind = meta.get("tokenizer", "bpe")
-        return cls(kind, data_dir / "tokenizer.json" if kind == "bpe" else None)
+        return cls.from_meta(meta, data_dir / "tokenizer.json" if kind == "bpe" else None)
+
+    @classmethod
+    def from_meta(cls, meta: dict, path: str | Path | None = None) -> "Tokenizer":
+        from chat import ChatFormat
+        chat = ChatFormat.from_meta(meta)
+        return cls(meta.get("tokenizer", "bpe"), path, chat.special if chat else None)
 
     def encode_batch(self, texts: list[str], num_threads: int | None = None) -> list[list[int]]:
         texts = [t.replace(EOT, "") for t in texts]
@@ -86,6 +93,21 @@ class Tokenizer:
 
     def decode(self, ids) -> str:
         ids = [int(i) for i in ids]
+        if self.special:
+            parts, run = [], []
+            for i in ids + [None]:
+                if i is None or i in self.special:
+                    if run:
+                        parts.append(self._decode_plain(run))
+                        run = []
+                    if i is not None:
+                        parts.append(self.special[i])
+                else:
+                    run.append(i)
+            return "".join(parts)
+        return self._decode_plain(ids)
+
+    def _decode_plain(self, ids: list[int]) -> str:
         if self.kind == "gpt2":
             return self._enc.decode([i for i in ids if i < self.vocab_size])
         return self._tok.decode(ids, skip_special_tokens=False)

@@ -265,6 +265,19 @@ class GPT(nn.Module):
                 logits = logits[:, -1]
 
 
+@torch.no_grad()
+def add_tokens(model: GPT, real_vocab_size: int) -> GPT:
+    """Enable padded vocabulary rows up to real_vocab_size, initialised to the mean of the existing embeddings."""
+    old = model.cfg.real_vocab_size
+    if not old < real_vocab_size <= model.cfg.vocab_size:
+        raise ValueError(f"cannot grow the vocabulary from {old} to {real_vocab_size} "
+                         f"(embedding rows: {model.cfg.vocab_size})")
+    w = model.tok_emb.weight
+    w[old:real_vocab_size] = w[:old].float().mean(0).to(w.dtype)
+    model.cfg.real_vocab_size = real_vocab_size
+    return model
+
+
 def mask_padded_vocab(logits, real_vocab_size: int):
     if real_vocab_size >= logits.size(-1):
         return logits
