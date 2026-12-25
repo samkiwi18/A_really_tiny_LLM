@@ -19,9 +19,12 @@ os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
 
 DATASETS = {
-    "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text",
-                        splits={"train": "train", "val": "validation"},
+    "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text", tokenizer="bpe",
+                        splits={"train": "train", "val": "validation"}, holdout_docs=None,
                         files={"train": "data/train-*.parquet", "val": "data/validation-*.parquet"}),
+    "fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", text="text", tokenizer="gpt2",
+                        splits={"train": "train", "val": "train"}, holdout_docs=10_000,
+                        files={"train": "sample/10BT/*.parquet", "val": "sample/10BT/*.parquet"}),
 }
 
 
@@ -35,12 +38,23 @@ def read_json(path: Path, default=None):
     return json.loads(path.read_text()) if path.exists() else default
 
 
+GPT2_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+
+
+def gpt2_encoding():
+    """The GPT-2 encoding; with LLM_OFFLINE_GPT2 set, a byte-level stand-in with the same EOT id (for tests)."""
+    import tiktoken
+    if os.environ.get("LLM_OFFLINE_GPT2"):
+        return tiktoken.Encoding("gpt2-bytes", pat_str=GPT2_PATTERN,
+                                 mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={EOT: 50256})
+    return tiktoken.get_encoding("gpt2")
+
+
 class Tokenizer:
     def __init__(self, kind: str, path: str | Path | None = None):
         self.kind = kind
         if kind == "gpt2":
-            import tiktoken
-            self._enc = tiktoken.get_encoding("gpt2")
+            self._enc = gpt2_encoding()
             self.eot_id = self._enc.eot_token
             self.vocab_size = self._enc.n_vocab
         elif kind == "bpe":
@@ -89,6 +103,16 @@ def train_bpe(texts, vocab_size: int, out_path: str | Path, length: int | None =
     tok.train_from_iterator(texts, trainer=trainer, length=length)
     tok.save(str(out_path))
     return Tokenizer("bpe", out_path)
+
+
+def split_range(spec: dict, split: str, max_docs: int | None) -> tuple[int, int | None]:
+    holdout = spec["holdout_docs"]
+    offset, limit = 0, None
+    if holdout is not None:
+        offset, limit = (0, holdout) if split == "val" else (holdout, None)
+    if max_docs is not None:
+        limit = max_docs if limit is None else min(limit, max_docs)
+    return offset, limit
 
 
 def hub_files(spec: dict, split: str) -> list[str]:
@@ -163,11 +187,13 @@ def iter_docs(dataset: str, split: str, start: int = 0, max_docs: int | None = N
               source: str = "auto", timeout: float | None = READ_TIMEOUT):
     """Documents of a split. Bounded reads download whole parquet files; unbounded ones stream."""
     spec = DATASETS[dataset]
-    limit = None if max_docs is None else max(0, max_docs - start)
+    offset, limit = split_range(spec, split, max_docs)
+    if limit is not None:
+        limit = max(0, limit - start)
     if source == "auto":
         source = "stream" if limit is None else "parquet"
     reader = iter_parquet if source == "parquet" else iter_stream
-    yield from with_timeout(reader(spec, split, start, limit), timeout)
+    yield from with_timeout(reader(spec, split, offset + start, limit), timeout)
 
 
 def batched(iterable, n: int):
@@ -335,7 +361,39 @@ def cmd_tokenizer(args):
     print(f"{len(ids)} tokens: {[tok.decode([i]) for i in ids]}")
 
 
+def cmd_prepare_fineweb(args):
+    import fineweb
+    import space
+    local, drive = Path(args.out), Path(args.drive) if args.drive else None
+    if args.run_dir:
+        space.check(drive or local, args.run_dir, local, args.max_tokens, args.model, args.batch_tokens,
+                    args.keep_every)
+    meta = {"dataset": args.dataset, "tokenizer": "gpt2", "vocab_size": 50257, "eot_id": 50256, "dtype": "uint16",
+            "shard_tokens": args.shard_tokens, "max_tokens": int(args.max_tokens),
+            "holdout_docs": DATASETS[args.dataset]["holdout_docs"]}
+    for d in filter(None, (local, drive)):
+        d.mkdir(parents=True, exist_ok=True)
+        old = read_json(d / "meta.json")
+        if old and any(old.get(k) != meta[k] for k in ("dataset", "tokenizer", "shard_tokens", "holdout_docs")):
+            raise SystemExit(f"{d} already holds data prepared with different settings: {old}")
+        write_json(d / "meta.json", meta)
+    for split in args.splits:
+        for attempt in range(args.retries + 1):
+            try:
+                fineweb.prepare(local, drive, split, args.max_tokens if split == "train" else None,
+                                args.shard_tokens, args.workers, args.download_dir)
+                break
+            except Exception as e:
+                if attempt == args.retries:
+                    raise
+                print(f"[{split}] error: {e!r}; resuming in 30s ({attempt + 1}/{args.retries})")
+                time.sleep(30)
+    cmd_info(argparse.Namespace(dir=drive or local))
+
+
 def cmd_prepare(args):
+    if DATASETS[args.dataset]["tokenizer"] == "gpt2":
+        return cmd_prepare_fineweb(args)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if not (out / "tokenizer.json").exists():
@@ -380,9 +438,18 @@ def cmd_info(args):
         if not state:
             continue
         tokens = sum(s["tokens"] for s in state["shards"])
-        docs = state["docs_done"]
-        print(f"{split}: {len(state['shards'])} shards, {docs:,} docs, {tokens:,} tokens "
-              f"({tokens / max(docs, 1):.1f} tokens/doc), complete={state['done']}")
+        docs = state["docs_done"] if "docs_done" in state else state["docs"]
+        line = (f"{split}: {len(state['shards'])} shards, {docs:,} docs, {tokens:,} tokens "
+                f"({tokens / max(docs, 1):.1f} tokens/doc")
+        if state.get("chars"):
+            line += f", {state['chars'] / max(tokens, 1):.3f} chars/token"
+        print(line + f"), complete={state['done']}")
+        for i, ses in enumerate(state.get("sessions", [])):
+            print(f"  session {i + 1}: {ses['tokens']:,} tokens in {ses['seconds']:.0f}s "
+                  f"({ses['tokens'] / max(ses['seconds'], 1e-9) / 1e6:.2f}M tok/s, {ses['workers']} workers, "
+                  f"{ses.get('download_wait_s', 0):.0f}s waiting for downloads"
+                  + (f", {ses['copied_gb']:.2f} GB copied to Drive in {ses['copy_s']:.0f}s" if "copy_s" in ses
+                     else "") + ")")
     files = shard_files(d, "val") or shard_files(d, "train")
     if files and meta:
         tok = Tokenizer.from_data_dir(d)
@@ -449,6 +516,15 @@ def main():
     r.add_argument("--shard-tokens", type=int, default=SHARD_TOKENS)
     r.add_argument("--batch-docs", type=int, default=1024)
     r.add_argument("--retries", type=int, default=5)
+    r.add_argument("--drive", default=None, help="fineweb-edu: copy each shard to this directory (Google Drive)")
+    r.add_argument("--max-tokens", type=float, default=10e9, help="fineweb-edu: training tokens to prepare")
+    r.add_argument("--workers", type=int, default=None, help="fineweb-edu: tokenizer processes (default: all cores)")
+    r.add_argument("--download-dir", default=None, help="fineweb-edu: where parquet files are downloaded")
+    r.add_argument("--run-dir", default=None,
+                   help="fineweb-edu: training run directory; checks the disk space for the whole run first")
+    r.add_argument("--model", default="small", help="fineweb-edu: model preset for the space check")
+    r.add_argument("--batch-tokens", type=int, default=524_288)
+    r.add_argument("--keep-every", type=int, default=1000)
     add_source_args(r)
     r.set_defaults(fn=cmd_prepare)
 

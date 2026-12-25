@@ -222,4 +222,6 @@ def test_iter_docs_from_parquet_files(tmp_path, monkeypatch):
     assert downloads == ["data/train-0.parquet"]
     assert list(data.iter_docs("tinystories", "train", start=1100, max_docs=1500)) == texts[1100:1500]
     assert list(data.iter_docs("tinystories", "train", start=5, max_docs=None, source="parquet")) == texts[5:]
+    assert list(data.iter_docs("fineweb-edu", "val", max_docs=None, source="parquet")) == texts[:10_000]
+    assert list(data.iter_docs("fineweb-edu", "val", start=100, max_docs=200, source="parquet")) == texts[100:200]
     assert list(data.iter_docs("tinystories", "train", start=1300, max_docs=1300)) == []
