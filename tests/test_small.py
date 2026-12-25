@@ -233,3 +233,90 @@ def test_hellaswag_scoring(tmp_path):
     assert hellaswag.fixed_subset(10_042, 1000) == hellaswag.fixed_subset(10_042, 1000)
     assert len(set(hellaswag.fixed_subset(10_042, 1000))) == 1000
     assert hellaswag.fixed_subset(5, 10) == list(range(5))
+
+
+def hub_parquet(path: Path, n: int) -> Path:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    rng = np.random.default_rng(1)
+    pq.write_table(pa.table({
+        "ind": list(range(n)), "activity_label": ["Cooking"] * n, "ctx_a": ["a"] * n, "ctx_b": ["b"] * n,
+        "ctx": [f"Context {i} begins and" for i in range(n)],
+        "endings": [[f"ending {k} of {i}." for k in range(4)] for i in range(n)],
+        "source_id": ["x"] * n, "split": ["val"] * n, "split_type": ["indomain"] * n,
+        "label": [str(int(v)) for v in rng.integers(4, size=n)]}), path)
+    return path
+
+
+def failing_downloads(monkeypatch, hub_status=404):
+    import urllib.error
+    import urllib.request
+
+    import huggingface_hub
+    calls = {"github": 0, "hub": []}
+
+    def urlopen(url, timeout=None):
+        calls["github"] += 1
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    def hf_hub_download(repo_id, filename, repo_type=None, revision=None, **kw):
+        calls["hub"].append(revision)
+        raise urllib.error.HTTPError(filename, hub_status, "Not Found", {}, None)
+
+    def no_sleep(s):
+        raise AssertionError("a client error must not be retried")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+    monkeypatch.setattr(hellaswag.time, "sleep", no_sleep)
+    return calls
+
+
+def test_hellaswag_404_falls_back_to_the_hub(tmp_path, monkeypatch):
+    import huggingface_hub
+    calls = failing_downloads(monkeypatch)
+    files = {"main": hub_parquet(tmp_path / "short.parquet", 10),
+             "refs/convert/parquet": hub_parquet(tmp_path / "full.parquet", hellaswag.N_VAL)}
+
+    def hf_hub_download(repo_id, filename, repo_type=None, revision=None, **kw):
+        assert repo_id == "Rowan/hellaswag" and repo_type == "dataset"
+        calls["hub"].append(revision)
+        return str(files[revision])
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+    path = hellaswag.download(tmp_path / "data")
+    assert calls == {"github": 1, "hub": ["main", "refs/convert/parquet"]}
+    examples = hellaswag.load(path)
+    assert len(examples) == hellaswag.N_VAL
+    assert set(examples[0]) == {"ctx", "endings", "label"} and examples[0]["ctx"] == "Context 0 begins and"
+    assert all(isinstance(ex["label"], int) and 0 <= ex["label"] < 4 and len(ex["endings"]) == 4 for ex in examples)
+    assert hellaswag.download(tmp_path / "data") == path and calls["github"] == 1
+
+
+def test_training_continues_without_hellaswag_and_posthoc_rebuilds_it(fw, monkeypatch, capsys):
+    prepare_train(fw)
+    calls = failing_downloads(monkeypatch)
+    run, ref = fw["tmp"] / "run", fw["tmp"] / "ref"
+    args = small_args(fw, run, "--ckpt-interval-min", "1000", "--max-steps", "8")
+    i = args.index("--hellaswag-file")
+    del args[i:i + 2]
+    assert main(args) == 8
+    out = capsys.readouterr().out
+    assert "warning: HellaSwag is unavailable" in out and "python hellaswag.py --run-dir" in out
+    assert calls == {"github": 1, "hub": ["main", "refs/convert/parquet"]}
+    assert not (run / "hellaswag.csv").exists()
+    assert "hellaswag" not in json.loads((run / "final.json").read_text())
+    assert not (fw["drive"] / hellaswag.FILE).exists()
+
+    hellaswag.main(["--run-dir", str(run), "--file", str(fw["hs"]), "--subset", "5", "--device", "cpu"])
+    post = rows(run / "hellaswag_posthoc.csv")
+    assert [(r["step"], r["n"], r["source"]) for r in post] == [
+        ("4", "5", "snapshot_0000004.pt"), ("8", "5", "snapshot_0000008.pt"), ("8", "10", "ckpt_0000008.pt")]
+    hellaswag.main(["--run-dir", str(run), "--file", str(fw["hs"]), "--subset", "5", "--device", "cpu"])
+    assert len(rows(run / "hellaswag_posthoc.csv")) == 3
+
+    assert main(small_args(fw, ref, "--ckpt-interval-min", "1000", "--max-steps", "8")) == 8
+    full = [r for r in rows(ref / "hellaswag.csv") if r["n"] == "10"]
+    assert [(r["acc"], r["acc_norm"]) for r in full] == [(post[2]["acc"], post[2]["acc_norm"])]
+    assert json.loads((run / "final.json").read_text())["hellaswag"] == pytest.approx(
+        json.loads((ref / "final.json").read_text())["hellaswag"])

@@ -511,10 +511,16 @@ def main(argv=None):
     hs_all = hs_subset = hs_log = None
     if args.hellaswag_every:
         import hellaswag
-        hs_all = hellaswag.load(args.hellaswag_file or hellaswag.download(args.data_dir))
-        hs_subset = [hs_all[i] for i in hellaswag.fixed_subset(len(hs_all), args.hellaswag_subset)]
-        hs_log = CSVLog(run_dir / "hellaswag.csv", ["step", "tokens", "n", "acc", "acc_norm", "elapsed_s"],
-                        resumed_at)
+        try:
+            hs_all = hellaswag.load(args.hellaswag_file or hellaswag.download(args.data_dir))
+        except Exception as e:
+            print(f"warning: HellaSwag is unavailable ({e}); training continues without the HellaSwag evaluation. "
+                  f"To compute it afterwards on the snapshots and the final checkpoint: "
+                  f"python hellaswag.py --run-dir {run_dir} --data-dir {args.data_dir}")
+        else:
+            hs_subset = [hs_all[i] for i in hellaswag.fixed_subset(len(hs_all), args.hellaswag_subset)]
+            hs_log = CSVLog(run_dir / "hellaswag.csv", ["step", "tokens", "n", "acc", "acc_norm", "elapsed_s"],
+                            resumed_at)
     writer = CheckpointWriter(run_dir, args.local_ckpt_dir, args.keep_last)
 
     try:
@@ -669,7 +675,7 @@ def main(argv=None):
         ev = statistics.median(eval_times) if eval_times else 0.0
         hs = statistics.median(hs_times) if hs_times else 0.0
         n_evals = target_steps // args.eval_interval
-        n_hs = target_steps // args.hellaswag_every if args.hellaswag_every else 0
+        n_hs = target_steps // args.hellaswag_every if hs_log else 0
         total = target_steps * st + n_evals * ev + n_hs * hs
         print(f"steady state: {st:.3f}s/step, {tokens_per_step / st / 1e3:.0f}k tok/s"
               + (f", mfu {model.estimate_mfu(tokens_per_step / st, dev['peak']):.1%}" if dev["peak"] else ""))

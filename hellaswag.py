@@ -23,27 +23,99 @@ REFERENCES = [
 ]
 
 
-def download(dest_dir, retries: int = 5, timeout: float = 60.0) -> Path:
-    dest = Path(dest_dir) / FILE
-    if dest.exists() and sum(1 for _ in dest.open()) == N_VAL:
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".tmp")
-    for attempt in range(retries + 1):
+HF_REPO = "Rowan/hellaswag"
+HF_FILES = [("main", "data/validation-00000-of-00001.parquet"),
+            ("refs/convert/parquet", "default/validation/0000.parquet")]
+
+
+class Unavailable(RuntimeError):
+    pass
+
+
+def http_status(e: BaseException) -> int | None:
+    status = getattr(e, "code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(e, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def permanent(e: BaseException) -> bool:
+    status = http_status(e)
+    if status is not None and 400 <= status < 500 and status not in (408, 429):
+        return True
+    return isinstance(e, ValueError) or type(e).__name__ in (
+        "EntryNotFoundError", "RepositoryNotFoundError", "RevisionNotFoundError", "GatedRepoError")
+
+
+def normalize(records) -> list[dict]:
+    out = []
+    for i, r in enumerate(records):
+        ctx, endings, label = r.get("ctx"), r.get("endings"), r.get("label")
+        if not isinstance(ctx, str) or not ctx:
+            raise ValueError(f"example {i}: missing or empty 'ctx'")
+        endings = list(endings) if endings is not None else None
+        if not endings or len(endings) != 4 or not all(isinstance(e, str) for e in endings):
+            raise ValueError(f"example {i}: 'endings' must be a list of 4 strings")
         try:
-            with urllib.request.urlopen(URL, timeout=timeout) as r:
-                tmp.write_bytes(r.read())
-            break
-        except OSError as e:
-            if attempt == retries:
-                raise
-            print(f"HellaSwag download failed ({e!r}); retrying in 30s")
-            time.sleep(30)
-    n = sum(1 for _ in tmp.open())
-    if n != N_VAL:
-        raise RuntimeError(f"{URL} has {n} examples, expected {N_VAL}")
-    os.replace(tmp, dest)
-    return dest
+            label = int(label)
+        except (TypeError, ValueError):
+            raise ValueError(f"example {i}: 'label' {label!r} is not an integer") from None
+        if not 0 <= label < 4:
+            raise ValueError(f"example {i}: 'label' {label} is not in 0..3")
+        out.append({"ctx": ctx, "endings": endings, "label": label})
+    if len(out) != N_VAL:
+        raise ValueError(f"{len(out)} examples, expected {N_VAL}")
+    return out
+
+
+def fetch_github(timeout: float = 60.0) -> list[dict]:
+    with urllib.request.urlopen(URL, timeout=timeout) as r:
+        return [json.loads(line) for line in r.read().decode().splitlines() if line.strip()]
+
+
+def fetch_hub(revision: str, filename: str) -> list[dict]:
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+    path = hf_hub_download(HF_REPO, filename, repo_type="dataset", revision=revision)
+    return pq.read_table(path, columns=["ctx", "endings", "label"]).to_pylist()
+
+
+def sources():
+    return [(f"GitHub rowanz/hellaswag ({URL})", fetch_github)] + [
+        (f"Hugging Face {HF_REPO} ({rev}: {name})", lambda rev=rev, name=name: fetch_hub(rev, name))
+        for rev, name in HF_FILES]
+
+
+def download(dest_dir, retries: int = 2, wait: float = 10.0) -> Path:
+    """Write the validation split to dest_dir as JSON lines, from the first source that works. Client errors
+    (such as 404) and invalid content are not retried; other errors are retried `retries` times."""
+    dest = Path(dest_dir) / FILE
+    if dest.exists():
+        try:
+            normalize(map(json.loads, dest.open()))
+            return dest
+        except ValueError:
+            pass
+    errors = []
+    for name, fetch in sources():
+        for attempt in range(retries + 1):
+            try:
+                examples = normalize(fetch())
+            except Exception as e:
+                if permanent(e) or attempt == retries:
+                    errors.append(f"{name}: {e!r}")
+                    print(f"HellaSwag: {name} failed ({e!r})")
+                    break
+                print(f"HellaSwag: {name} failed ({e!r}); retrying in {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".tmp")
+            tmp.write_text("".join(json.dumps(ex) + "\n" for ex in examples))
+            os.replace(tmp, dest)
+            print(f"HellaSwag: {len(examples):,} validation examples from {name}")
+            return dest
+    raise Unavailable("HellaSwag could not be downloaded: " + "; ".join(errors))
 
 
 def load(path) -> list[dict]:
@@ -99,3 +171,82 @@ def evaluate(model, tok, examples: list[dict], device="cpu", amp=nullcontext, ba
     model.train(was_training)
     n = len(examples)
     return {"n": n, "acc": correct / n, "acc_norm": correct_norm / n}
+
+
+def posthoc_sources(run_dir: Path) -> list[tuple[str, Path]]:
+    from sample import resolve_source
+    out = [("snapshot", p) for p in sorted(run_dir.glob("snapshot_*.pt"))]
+    try:
+        out.append(("final", resolve_source(run_dir)))
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def posthoc(run_dir, data_dir=None, file=None, subset: int = 1000, seed: int = 0, batch: int = 8,
+            device: str = "auto", out=None) -> Path:
+    """Evaluate HellaSwag after training: the fixed subset on every snapshot and the latest regular checkpoint,
+    all examples on the latest regular checkpoint. Rows already in the output file are skipped."""
+    import csv
+    from sample import load_model, load_tokenizer, pick_device
+    run_dir = Path(run_dir)
+    out = Path(out) if out else run_dir / "hellaswag_posthoc.csv"
+    done = set()
+    if out.exists():
+        with out.open() as f:
+            done = {(int(r["step"]), int(r["n"])) for r in csv.DictReader(f)}
+    device, dtype = pick_device(device)
+    amp = (lambda: torch.autocast("cuda", dtype=dtype)) if dtype is not None else nullcontext
+    examples = load_path = None
+    fields = ["step", "tokens", "n", "acc", "acc_norm", "source"]
+    for kind, path in posthoc_sources(run_dir):
+        model, cfg, info = load_model(path, device)
+        if examples is None:
+            data_dir = data_dir or info.get("data_dir")
+            load_path = file or download(data_dir)
+            examples = load(load_path)
+            sub = [examples[i] for i in fixed_subset(len(examples), subset, seed)]
+            tok = load_tokenizer(data_dir, info)
+        sets = [sub] + ([examples] if kind == "final" and len(examples) > len(sub) else [])
+        for exs in sets:
+            if (info["step"], len(exs)) in done:
+                continue
+            t0 = time.time()
+            r = evaluate(model, tok, exs, device, amp, batch)
+            new = not out.exists()
+            with out.open("a", newline="") as f:
+                w = csv.DictWriter(f, fields)
+                if new:
+                    w.writeheader()
+                w.writerow({"step": info["step"], "tokens": info.get("tokens") or "", "n": r["n"],
+                            "acc": f"{r['acc']:.5f}", "acc_norm": f"{r['acc_norm']:.5f}", "source": path.name})
+            done.add((info["step"], len(exs)))
+            print(f"{path.name} (step {info['step']}): {r['n']:,} examples, acc {r['acc']:.4f}, "
+                  f"acc_norm {r['acc_norm']:.4f} ({time.time() - t0:.0f}s)")
+            final_json = run_dir / "final.json"
+            if exs is examples and final_json.exists():
+                final = json.loads(final_json.read_text())
+                if final.get("step") == info["step"] and "hellaswag" not in final:
+                    final["hellaswag"] = r
+                    final_json.write_text(json.dumps(final, indent=2))
+        del model
+    return out
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(description="HellaSwag on the snapshots and the final checkpoint of a run")
+    p.add_argument("--run-dir", required=True)
+    p.add_argument("--data-dir", default=None, help="default: the data directory stored in the checkpoints")
+    p.add_argument("--file", default=None, help="HellaSwag JSON lines; default: downloaded into --data-dir")
+    p.add_argument("--subset", type=int, default=1000)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--batch", type=int, default=8)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--out", default=None, help="default: RUN_DIR/hellaswag_posthoc.csv")
+    a = p.parse_args(argv)
+    posthoc(a.run_dir, a.data_dir, a.file, a.subset, a.seed, a.batch, a.device, a.out)
+
+
+if __name__ == "__main__":
+    main()
