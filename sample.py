@@ -101,7 +101,13 @@ class StreamPrinter:
 
 def generate_one(model, tok: Tokenizer, prompt: str, s: Settings, generator, device: str, dtype=None,
                  out=None) -> list[int]:
-    prefix = [tok.eot_id] + tok.encode(prompt)
+    return generate_from(model, tok, [tok.eot_id] + tok.encode(prompt), s, generator, device, dtype, out)
+
+
+def generate_from(model, tok: Tokenizer, prefix: list[int], s: Settings, generator, device: str, dtype=None,
+                  out=None, stop: set[int] | None = None) -> list[int]:
+    """New token ids after `prefix`, up to the first stop token (default: <|endoftext|>), which is not included."""
+    stop = {tok.eot_id} if stop is None else stop
     idx = torch.tensor([prefix], dtype=torch.long, device=device)
     amp = torch.autocast(device_type="cuda", dtype=dtype) if dtype is not None else nullcontext()
     printer = StreamPrinter(tok, out) if out is not None else None
@@ -110,7 +116,7 @@ def generate_one(model, tok: Tokenizer, prompt: str, s: Settings, generator, dev
         for t in model.generate_stream(idx, s.max_new_tokens, temperature=s.temperature, top_k=s.top_k,
                                        top_p=s.top_p, generator=generator):
             t = int(t[0, 0])
-            if t == tok.eot_id:
+            if t in stop:
                 break
             new.append(t)
             if printer:

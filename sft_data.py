@@ -300,6 +300,8 @@ class SFTData:
         self.rows = np.load(d / f"{split}_rows.npy")
         self.source = np.load(d / f"{split}_source.npy")
         self.lengths = np.diff(self.offsets)
+        self.n_targets = np.add.reduceat(self.target, self.offsets[:-1], dtype=np.int64) if len(self) else \
+            np.zeros(0, dtype=np.int64)
         self.pad_id = int(self.meta["eot_id"])
 
     def __len__(self):
@@ -309,10 +311,11 @@ class SFTData:
         a, b = self.offsets[i], self.offsets[i + 1]
         return np.asarray(self.tokens[a:b]), np.asarray(self.target[a:b]).astype(bool)
 
-    def batch(self, indices) -> tuple:
-        """Inputs and labels padded to the longest conversation of the batch; padding gets IGNORE_INDEX."""
+    def batch(self, indices, pad_multiple: int = 1) -> tuple:
+        """Inputs and labels padded to the longest conversation of the batch, rounded up to a multiple of
+        pad_multiple; padding gets IGNORE_INDEX."""
         import torch
-        width = int(self.lengths[indices].max()) - 1
+        width = padded_width(self.lengths[indices], pad_multiple)
         x = torch.full((len(indices), width), self.pad_id, dtype=torch.long)
         y = torch.full((len(indices), width), IGNORE_INDEX, dtype=torch.long)
         for j, i in enumerate(indices):
@@ -339,6 +342,11 @@ def epoch_batches(lengths: np.ndarray, batch_size: int, seed: int, epoch: int, b
     if shuffle:
         batches = [batches[i] for i in rng.permutation(len(batches))]
     return batches
+
+
+def padded_width(lengths: np.ndarray, pad_multiple: int = 1) -> int:
+    width = int(lengths.max()) - 1
+    return -(-width // pad_multiple) * pad_multiple
 
 
 def micro_batches(indices: np.ndarray, micro: int) -> list[np.ndarray]:
@@ -385,12 +393,13 @@ class SFTLoader:
         self.epoch, self.pos = state["epoch"], state["pos"]
 
 
-def padding_stats(lengths: np.ndarray, batch_size: int, micro: int, seed: int = 0, bucket: int = BUCKET) -> dict:
+def padding_stats(lengths: np.ndarray, batch_size: int, micro: int, seed: int = 0, bucket: int = BUCKET,
+                  pad_multiple: int = 1) -> dict:
     """Fraction of padding positions over one epoch, with each micro-batch padded to its longest conversation."""
     real = padded = 0
     for b in epoch_batches(lengths, batch_size, seed, 0, bucket):
         for m in micro_batches(b, micro):
-            width = int(lengths[m].max()) - 1
+            width = padded_width(lengths[m], pad_multiple)
             padded += width * len(m)
             real += int((lengths[m] - 1).sum())
     return {"positions": padded, "real": real, "padding_fraction": 1 - real / max(padded, 1)}
