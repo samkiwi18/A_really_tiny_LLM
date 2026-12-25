@@ -82,9 +82,12 @@ def read_selected(paths: list[Path], counts: list[int], idx: np.ndarray):
 _worker = {}
 
 
-def _init_worker():
+def _init_worker(offline=None):
     from data import Tokenizer
-    _worker["tok"], _worker["fmt"] = Tokenizer("gpt2"), ChatFormat.gpt2()
+    if offline is not None:
+        os.environ["LLM_OFFLINE_GPT2"] = offline
+    tok = Tokenizer("gpt2")
+    _worker.update(tok=tok, fmt=ChatFormat.gpt2(tok.eot_id), mode=os.environ.get("LLM_OFFLINE_GPT2"))
 
 
 def _valid(fmt: ChatFormat, messages) -> bool:
@@ -97,7 +100,7 @@ def _valid(fmt: ChatFormat, messages) -> bool:
 
 def render_chunk(conversations: list, block_size: int) -> list[tuple]:
     """(status, has_system, turns, ids, target) for each conversation; status is ok, long or invalid."""
-    if not _worker:
+    if not _worker or _worker["mode"] != os.environ.get("LLM_OFFLINE_GPT2"):
         _init_worker()
     tok, fmt = _worker["tok"], _worker["fmt"]
     valid = [_valid(fmt, msgs) for msgs in conversations]
@@ -124,9 +127,9 @@ def split_files(split: str) -> list[str]:
             f"{split}_source.npy"]
 
 
-def config(subset, seed, block_size, val_max) -> dict:
+def config(subset, seed, block_size, val_max, eot_id: int) -> dict:
     return {"dataset": DATASET, "subset": subset, "seed": seed, "block_size": block_size, "val_max": val_max,
-            "chat": ChatFormat.gpt2().to_meta(), "format_version": FORMAT_VERSION}
+            "chat": ChatFormat.gpt2(eot_id).to_meta(), "format_version": FORMAT_VERSION}
 
 
 def check_space(out: Path, drive: Path | None, n_conversations: int, download_dir: Path):
@@ -147,7 +150,6 @@ def prepare_split(split: str, out: Path, paths: list[Path], n: int | None, seed:
     t0 = time.time()
     counts = [pq.ParquetFile(p).metadata.num_rows for p in paths]
     idx = select(counts, n, seed)
-    fmt = ChatFormat.gpt2()
     rows, sources, offsets = [], [], [0]
     source_names: dict[str, int] = {}
     stats = {"rows_in_split": sum(counts), "selected": len(idx), "kept": 0, "dropped_long": 0,
@@ -170,7 +172,8 @@ def prepare_split(split: str, out: Path, paths: list[Path], n: int | None, seed:
         ctx = get_context("forkserver" if "forkserver" in get_all_start_methods() else "spawn")
         if ctx.get_start_method() == "forkserver":
             ctx.set_forkserver_preload(["sft_data"])
-        pool = ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker)
+        pool = ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker,
+                                   initargs=(os.environ.get("LLM_OFFLINE_GPT2"),))
     try:
         with open(out / f"{split}_tokens.bin", "wb") as ftok, open(out / f"{split}_target.bin", "wb") as ftgt:
             pending = []
@@ -247,7 +250,9 @@ def prepare(out, drive=None, subset: int | None = SUBSET, seed: int = 0, workers
     the result to `drive`, and write meta.json last. A directory already prepared with the same settings is kept."""
     out = Path(out)
     drive = Path(drive) if drive else None
-    cfg = config(subset, seed, block_size, val_max)
+    from data import Tokenizer
+    gpt2 = Tokenizer("gpt2")
+    cfg = config(subset, seed, block_size, val_max, gpt2.eot_id)
     for d in ([drive] if drive else []) + [out]:
         meta = read_json(d / "meta.json")
         if meta and meta.get("config") == cfg and all((d / f).exists() for s in ("train", "val")
@@ -260,7 +265,7 @@ def prepare(out, drive=None, subset: int | None = SUBSET, seed: int = 0, workers
     check_space(out, drive, (subset or 500_000) + (val_max or 30_000), download_dir)
     for d in [out] + ([drive] if drive else []):
         (d / "meta.json").unlink(missing_ok=True)
-    meta = {"dataset": DATASET, "tokenizer": "gpt2", "vocab_size": 50257, "eot_id": 50256,
+    meta = {"dataset": DATASET, "tokenizer": "gpt2", "vocab_size": gpt2.vocab_size, "eot_id": gpt2.eot_id,
             "chat": cfg["chat"], "block_size": block_size, "ignore_index": IGNORE_INDEX, "config": cfg,
             "splits": {}}
     for split in ("train", "val"):

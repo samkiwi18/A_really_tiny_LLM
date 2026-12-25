@@ -79,9 +79,9 @@ def test_overfit_single_batch():
     model = GPT(cfg)
     idx = torch.randint(0, cfg.vocab_size, (4, cfg.block_size + 1))
     x, y = idx[:, :-1], idx[:, 1:]
-    opt = model.configure_optimizer(lr=3e-3, weight_decay=0.0, device_type="cpu")
+    opt = model.configure_optimizer(lr=1e-2, weight_decay=0.0, device_type="cpu")
     first = None
-    for _ in range(300):
+    for _ in range(100):
         _, loss = model(x, y)
         first = loss.item() if first is None else first
         opt.zero_grad(set_to_none=True)

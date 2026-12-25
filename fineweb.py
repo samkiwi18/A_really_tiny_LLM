@@ -283,7 +283,9 @@ class TaskSource:
 _worker = {}
 
 
-def _init_worker():
+def _init_worker(offline=None):
+    if offline is not None:
+        os.environ["LLM_OFFLINE_GPT2"] = offline
     _worker["enc"] = gpt2_encoding()
     _worker["file"] = (None, None)
 
@@ -390,7 +392,8 @@ def prepare(local_dir, drive_dir=None, split: str = "train", max_tokens: float |
     ctx = get_context("forkserver" if "forkserver" in get_all_start_methods() else "spawn")
     if ctx.get_start_method() == "forkserver":
         ctx.set_forkserver_preload(["fineweb"])
-    pool = ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker)
+    pool = ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker,
+                               initargs=(os.environ.get("LLM_OFFLINE_GPT2"),))
     copier = DriveCopier(local_dir, drive_dir, split) if drive_dir else None
     if copier:
         copier.sync(state)

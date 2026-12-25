@@ -3,7 +3,7 @@ import json
 import os
 import sys
 from contextlib import nullcontext
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import torch
@@ -126,6 +126,22 @@ def generate_from(model, tok: Tokenizer, prefix: list[int], s: Settings, generat
     return new
 
 
+def chat_reply(model, tok: Tokenizer, messages: list[dict], s: Settings, generator, device: str, dtype=None,
+               out=None) -> tuple[str, list[dict]]:
+    """The next assistant message, and the conversation it answers after dropping the oldest exchanges that do not
+    fit in the context together with room for the reply."""
+    from chat import fit_context
+    fmt = tok.chat
+    if fmt is None:
+        raise ValueError("this model has no chat format: it is not a fine-tuned chat model")
+    block = model.cfg.block_size
+    kept, _ = fit_context(fmt, tok, messages, block - min(s.max_new_tokens, block // 2))
+    prefix = fmt.prompt(tok, kept)
+    room = replace(s, max_new_tokens=min(s.max_new_tokens, block - len(prefix)))
+    ids = generate_from(model, tok, prefix, room, generator, device, dtype, out, stop=set(fmt.special) | {fmt.eot_id})
+    return tok.decode(ids), kept
+
+
 def make_generator(device: str, seed: int) -> torch.Generator:
     return torch.Generator(device=device).manual_seed(seed)
 
@@ -227,6 +243,62 @@ def repl(model, tok, s: Settings, device, dtype, read=input, out=sys.stdout):
             out.write("\n[interrupted]\n")
 
 
+CHAT_HELP = """commands:
+  :reset         clear the conversation
+  :history       show the conversation
+  :temp X, :topk N|off, :topp P|off, :max N, :seed N, :show, :help, :quit
+any other line is a user message; the oldest exchanges are dropped when the conversation exceeds the context"""
+
+
+def chat_repl(model, tok, s: Settings, device, dtype, system: str | None = None, read=input, out=sys.stdout):
+    generator = make_generator(device, s.seed)
+    start = [{"role": "system", "content": system}] if system else []
+    history = list(start)
+    out.write(f"{s.describe()}\ntype a message, or :help for commands\n")
+    while True:
+        try:
+            line = read("user> ")
+        except (EOFError, KeyboardInterrupt):
+            out.write("\n")
+            return history
+        if not line.strip():
+            continue
+        if line.startswith(":"):
+            cmd = line.strip().lower()
+            if cmd == ":reset":
+                history = list(start)
+                out.write("conversation cleared\n")
+                continue
+            if cmd == ":history":
+                for m in history:
+                    out.write(f"[{m['role']}] {m['content']}\n")
+                continue
+            msg = CHAT_HELP if cmd == ":help" else apply_command(line.strip(), s)
+            if msg == "quit":
+                return history
+            if msg == "reseed":
+                generator = make_generator(device, s.seed)
+                msg = s.describe()
+            out.write(msg + "\n")
+            continue
+        out.write("assistant> ")
+        out.flush()
+        try:
+            reply, kept = chat_reply(model, tok, history + [{"role": "user", "content": line}], s, generator,
+                                     device, dtype, out=out)
+        except KeyboardInterrupt:
+            out.write("\n[interrupted]\n")
+            continue
+        except ValueError as e:
+            out.write(f"[{e}]\n")
+            continue
+        dropped = len(history) + 1 - len(kept)
+        if dropped:
+            out.write(f"\n[{dropped} oldest messages dropped to fit the context]")
+        history = kept + [{"role": "assistant", "content": reply}]
+        out.write("\n")
+
+
 def compare(sources, data_dir, prompt: str, s: Settings, device, dtype, out=sys.stdout, stream=True):
     loaded = []
     for src in sources:
@@ -256,6 +328,8 @@ def build_parser():
     p.add_argument("--data-dir", help="data directory with the tokenizer used for training")
     p.add_argument("--prompt", default=None)
     p.add_argument("--interactive", action="store_true")
+    p.add_argument("--chat", action="store_true", help="multi-turn chat with a fine-tuned model")
+    p.add_argument("--system", default=None, help="system message for --chat")
     p.add_argument("--max-new-tokens", type=int, default=300)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top-k", type=int, default=50, help="0 disables top-k")
@@ -287,7 +361,11 @@ def main(argv=None):
     step = f"step {info['step']:,}" if info["step"] is not None else "unknown step"
     print(f"loaded {info['name']} ({step}, {model.num_params() / 1e6:.1f}M params) on {device}"
           f"{' with bf16 autocast' if dtype else ''} | seed {seed}", file=sys.stderr)
-    if args.interactive or args.prompt is None:
+    if args.chat:
+        if tok.chat is None:
+            raise SystemExit(f"{info['name']} has no chat format: --chat needs a fine-tuned model")
+        chat_repl(model, tok, s, device, dtype, system=args.system)
+    elif args.interactive or args.prompt is None:
         repl(model, tok, s, device, dtype)
     else:
         run_prompt(model, tok, args.prompt, s, make_generator(device, seed), device, dtype,

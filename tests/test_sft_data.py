@@ -13,6 +13,7 @@ import sft_data
 from chat import IGNORE_INDEX, ChatFormat, labels, segments
 from data import Tokenizer
 from sft_data import SFTData, SFTLoader, epoch_batches, micro_batches, padding_stats
+from vocab import MINI_EOT
 
 WORDS = "the a cat dog river sun moon tree house water light green small quick answer question".split()
 
@@ -44,6 +45,10 @@ def write_parquet(path, rows, start, seed):
 
 @pytest.fixture
 def smol(tmp_path, monkeypatch):
+    return build_smol(tmp_path, monkeypatch)
+
+
+def build_smol(tmp_path, monkeypatch):
     hub = tmp_path / "hub"
     (hub / "data").mkdir(parents=True)
     files = {"train": ["data/train-00000-of-00002.parquet", "data/train-00001-of-00002.parquet"],
@@ -73,8 +78,9 @@ def prepare(smol, name, **kw):
 
 def test_prepare_counts_and_tokens(smol, capsys):
     meta = prepare(smol, "a")
-    tok, fmt = Tokenizer.from_meta(meta), ChatFormat.gpt2()
-    assert meta["chat"] == fmt.to_meta() and meta["chat"]["real_vocab_size"] == 50261
+    tok, fmt = Tokenizer.from_meta(meta), ChatFormat.gpt2(MINI_EOT)
+    assert meta["chat"] == fmt.to_meta() and meta["chat"]["real_vocab_size"] == MINI_EOT + 5
+    assert (meta["vocab_size"], meta["eot_id"]) == (MINI_EOT + 1, MINI_EOT)
     for split, n in (("train", 300), ("val", 90)):
         s = meta["splits"][split]
         convs = smol["convs"][split]
@@ -177,8 +183,9 @@ def test_batch_tensors_follow_the_loss_mask(smol):
 
 
 def test_segments_show_the_mask():
-    tok = Tokenizer.from_meta({"tokenizer": "gpt2", "eot_id": 50256, "chat": ChatFormat.gpt2().to_meta()})
-    ids, target = ChatFormat.gpt2().render(tok, [{"role": "user", "content": "Hi"},
+    fmt = ChatFormat.gpt2(MINI_EOT)
+    tok = Tokenizer.from_meta({"tokenizer": "gpt2", "eot_id": MINI_EOT, "chat": fmt.to_meta()})
+    ids, target = fmt.render(tok, [{"role": "user", "content": "Hi"},
                                                  {"role": "assistant", "content": "Hello!"}])
     assert segments(tok, ids, target) == [("<|endoftext|><|user|>Hi<|end|><|assistant|>", False),
                                           ("Hello!<|end|>", True)]

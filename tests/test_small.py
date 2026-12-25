@@ -19,6 +19,7 @@ from data import Tokenizer, write_json
 from model import GPT, get_config
 from test_fineweb import docs, hub, parquet_files  # noqa: F401
 from train import list_checkpoints, main
+from vocab import MINI_OVERRIDE, small_config
 
 SEQ = 32
 
@@ -40,13 +41,23 @@ def make_hellaswag(path: Path, n: int = 10):
 
 
 @pytest.fixture
-def fw(hub, tmp_path):
+def vocab(request, monkeypatch):
+    full = getattr(request, "param", "mini") == "full"
+    if full:
+        monkeypatch.setenv("LLM_OFFLINE_GPT2", "1")
+    return full
+
+
+@pytest.fixture
+def fw(vocab, hub, tmp_path):
     drive, local = tmp_path / "drive", tmp_path / "local"
+    gpt2 = Tokenizer("gpt2")
     write_json(drive.mkdir(parents=True) or drive / "meta.json", {"dataset": "fineweb-edu", "tokenizer": "gpt2",
-                                                               "vocab_size": 50257, "eot_id": 50256})
+                                                               "vocab_size": gpt2.vocab_size, "eot_id": gpt2.eot_id})
     write_json(drive / "census.json", fineweb.census())
     fineweb.prepare(local, drive, "val", shard_tokens=4_000, workers=2, log_every=0)
-    return {"drive": drive, "local": local, "hs": make_hellaswag(tmp_path / "hs.jsonl"), "tmp": tmp_path}
+    return {"drive": drive, "local": local, "hs": make_hellaswag(tmp_path / "hs.jsonl"), "tmp": tmp_path,
+            "override": [] if vocab else MINI_OVERRIDE, "V": gpt2.vocab_size}
 
 
 def prepare_train(fw):
@@ -56,7 +67,7 @@ def prepare_train(fw):
 def small_args(fw, run, *extra):
     return ["--model", "small", "--data-dir", str(fw["drive"]), "--stage-dir", str(fw["local"]),
             "--run-dir", str(run), "--device", "cpu",
-            "--override", "n_layer=2", "n_head=2", "d_model=64", f"block_size={SEQ}",
+            "--override", "n_layer=2", "n_head=2", "d_model=64", f"block_size={SEQ}", *fw["override"],
             "--batch-tokens", str(8 * SEQ), "--micro-batch", "4", "--max-steps", "12", "--warmup-steps", "3",
             "--lr", "3e-3", "--log-interval", "1", "--eval-interval", "6", "--eval-batches", "1",
             "--eval-batch-size", "64", "--sample-tokens", "8", "--samples", "1",
@@ -85,7 +96,8 @@ def test_census_and_available_sequences(fw, docs):
     assert 0.99 * exact < estimate <= exact
 
 
-def test_small_run_resumes_exactly_with_background_copies(fw, capsys):
+@pytest.mark.parametrize("vocab", ["mini", pytest.param("full", marks=pytest.mark.slow)], indirect=True)
+def test_small_run_resumes_exactly_with_background_copies(vocab, fw, capsys):
     prepare_train(fw)
     ref, res = fw["tmp"] / "ref", fw["tmp"] / "res"
     assert main(small_args(fw, ref, "--ckpt-interval-min", "1000")) == 12
@@ -121,7 +133,7 @@ def test_small_run_resumes_exactly_with_background_copies(fw, capsys):
     shutil.rmtree(fw["local"])
     model, cfg, info = load_model(res / "snapshot_0000008.pt")
     assert info["data_dir"] == str(fw["drive"]) and load_tokenizer(None, info).kind == "gpt2"
-    assert cfg.real_vocab_size == 50257 and info["step"] == 8
+    assert cfg.real_vocab_size == fw["V"] == (50257 if vocab else 512) and info["step"] == 8
 
     import contextlib, io, zipfile
     import pretrained
@@ -187,7 +199,9 @@ def test_max_steps_follow_the_available_data(fw, capsys):
     assert torch.load(run / "ckpt_0000002.pt", weights_only=False)["max_steps"] == steps
 
 
-def test_training_starts_while_shards_are_prepared(fw, capsys):
+def test_training_starts_while_shards_are_prepared(fw, capsys, monkeypatch):
+    sleep = fineweb.time.sleep
+    monkeypatch.setattr(fineweb.time, "sleep", lambda s: sleep(min(s, 0.2)))
     ref = fw["tmp"] / "ref"
     gate = threading.Event()
     worker = threading.Thread(target=lambda: (gate.wait(), prepare_train(fw)))
@@ -205,7 +219,7 @@ def test_training_starts_while_shards_are_prepared(fw, capsys):
 
 def test_hellaswag_scoring(tmp_path):
     torch.manual_seed(0)
-    cfg = get_config("small", n_layer=1, n_head=2, d_model=32, block_size=48)
+    cfg = small_config(n_layer=1, n_head=2, d_model=32, block_size=48)
     model = GPT(cfg).eval()
     tok = Tokenizer("gpt2")
     examples = hellaswag.load(make_hellaswag(tmp_path / "hs.jsonl", 6))

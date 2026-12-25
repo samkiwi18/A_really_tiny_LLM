@@ -37,7 +37,7 @@ def test_tokenizer_roundtrip(tokenizer):
     assert tokenizer.eot_id not in tokenizer.encode(f"before {EOT} after")
 
 
-def test_gpt2_tokenizer(tmp_path):
+def test_gpt2_tokenizer(full_gpt2, tmp_path):
     tok = Tokenizer("gpt2")
     assert tok.vocab_size == 50257 and tok.eot_id == 50256
     assert tok.decode(tok.encode("Hello world")) == "Hello world"

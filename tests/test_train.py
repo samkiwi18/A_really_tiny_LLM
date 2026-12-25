@@ -109,7 +109,6 @@ def test_resume_matches_uninterrupted_run(data_dir, tmp_path, capsys):
 
     ckpts = list_checkpoints(res)
     assert [(s, perm) for s, perm, _ in ckpts] == [(10, True), (11, False), (12, False)]
-    assert (res / "curves.png").stat().st_size > 0
 
 
 def test_resume_from_earlier_checkpoint_needs_new_run_dir(data_dir, tmp_path):

@@ -6,6 +6,7 @@ from pathlib import Path
 
 REQUIRED = ("model.safetensors", "config.json", "meta.json")
 OPTIONAL = ("tokenizer.json", "tokenizer_meta.json")
+DOCS = ("README.md",)
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
 
@@ -30,7 +31,7 @@ def package(export_dir: str | Path, out: str | Path) -> tuple[Path, str]:
     missing = [f for f in REQUIRED if not (export_dir / f).exists()]
     if read_json(export_dir / "meta.json").get("tokenizer", "bpe") == "bpe":
         missing += [f for f in OPTIONAL if not (export_dir / f).exists()]
-    files = REQUIRED + tuple(f for f in OPTIONAL if (export_dir / f).exists())
+    files = REQUIRED + tuple(f for f in OPTIONAL + DOCS if (export_dir / f).exists())
     if missing:
         raise SystemExit(f"{export_dir} is missing {missing}: run export.py first")
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -2,8 +2,7 @@
 from dataclasses import dataclass
 
 IGNORE_INDEX = -1
-GPT2_SPECIAL = {"user": ("<|user|>", 50257), "assistant": ("<|assistant|>", 50258), "end": ("<|end|>", 50259),
-                "system": ("<|system|>", 50260)}
+SPECIAL = {"user": "<|user|>", "assistant": "<|assistant|>", "end": "<|end|>", "system": "<|system|>"}
 ROLES = ("system", "user", "assistant")
 
 
@@ -14,7 +13,9 @@ class ChatFormat:
 
     @classmethod
     def gpt2(cls, eot_id: int = 50256) -> "ChatFormat":
-        return cls(dict(GPT2_SPECIAL), eot_id)
+        """The chat tokens take the first padded rows after the vocabulary, which ends with <|endoftext|>:
+        ids 50257-50260 for GPT-2."""
+        return cls({name: (text, eot_id + 1 + k) for k, (name, text) in enumerate(SPECIAL.items())}, eot_id)
 
     @classmethod
     def from_meta(cls, meta: dict) -> "ChatFormat | None":
@@ -96,3 +97,18 @@ def segments(tok, ids, target) -> list[tuple[str, bool]]:
     if run:
         out.append((tok.decode(run), flag))
     return out
+
+
+def fit_context(fmt: ChatFormat, tok, messages: list[dict], budget: int) -> tuple[list[dict], int]:
+    """Drop the oldest exchanges (a user message and the replies after it) until the prompt for the next reply
+    fits in `budget` tokens. A leading system message is kept. Returns the kept messages and how many were dropped."""
+    system = messages[:1] if messages and messages[0]["role"] == "system" else []
+    rest, dropped = list(messages[len(system):]), 0
+    while len(fmt.prompt(tok, system + rest)) > budget:
+        k = 1
+        while k < len(rest) and rest[k]["role"] != "user":
+            k += 1
+        if k >= len(rest):
+            raise ValueError(f"the last message does not fit in the context ({budget} tokens for the prompt)")
+        rest, dropped = rest[k:], dropped + k
+    return system + rest, dropped

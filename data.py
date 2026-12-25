@@ -41,22 +41,34 @@ def read_json(path: Path, default=None):
 GPT2_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 
 
+OFFLINE_MINI_VOCAB = 512
+
+
 def gpt2_encoding():
-    """The GPT-2 encoding; with LLM_OFFLINE_GPT2 set, an offline stand-in with the same ids and EOT (for tests)."""
+    """The GPT-2 encoding. For tests, LLM_OFFLINE_GPT2=1 gives an offline stand-in with the same number of ids and
+    the same EOT id, and LLM_OFFLINE_GPT2=mini a stand-in with a vocabulary of OFFLINE_MINI_VOCAB ids."""
     import tiktoken
-    if os.environ.get("LLM_OFFLINE_GPT2"):
-        ranks = {bytes([i]): i for i in range(256)}
+    mode = os.environ.get("LLM_OFFLINE_GPT2")
+    if not mode:
+        return tiktoken.get_encoding("gpt2")
+    ranks = {bytes([i]): i for i in range(256)}
+    if mode == "mini":
+        n_vocab = OFFLINE_MINI_VOCAB
+        chars = b" etaoinshrdlucmfwypvbgkjqxz.,"
+        pairs = (bytes([a, b]) for a in chars for b in chars)
+    else:
+        n_vocab = 50257
         pairs = (bytes([a, b]) for a in range(256) for b in range(256))
-        ranks.update((pair, 256 + i) for i, pair in zip(range(50256 - 256), pairs))
-        return tiktoken.Encoding("gpt2-bytes", pat_str=GPT2_PATTERN, mergeable_ranks=ranks,
-                                 special_tokens={EOT: 50256})
-    return tiktoken.get_encoding("gpt2")
+    ranks.update((pair, 256 + i) for i, pair in zip(range(n_vocab - 1 - 256), pairs))
+    return tiktoken.Encoding(f"gpt2-offline-{mode}", pat_str=GPT2_PATTERN, mergeable_ranks=ranks,
+                             special_tokens={EOT: n_vocab - 1})
 
 
 class Tokenizer:
     def __init__(self, kind: str, path: str | Path | None = None, special: dict[int, str] | None = None):
         self.kind = kind
         self.special = dict(special or {})
+        self.chat = None
         if kind == "gpt2":
             self._enc = gpt2_encoding()
             self.eot_id = self._enc.eot_token
@@ -80,7 +92,9 @@ class Tokenizer:
     def from_meta(cls, meta: dict, path: str | Path | None = None) -> "Tokenizer":
         from chat import ChatFormat
         chat = ChatFormat.from_meta(meta)
-        return cls(meta.get("tokenizer", "bpe"), path, chat.special if chat else None)
+        tok = cls(meta.get("tokenizer", "bpe"), path, chat.special if chat else None)
+        tok.chat = chat
+        return tok
 
     def encode_batch(self, texts: list[str], num_threads: int | None = None) -> list[list[int]]:
         texts = [t.replace(EOT, "") for t in texts]
@@ -418,7 +432,9 @@ def cmd_prepare_fineweb(args):
     if args.run_dir:
         space.check(drive or local, args.run_dir, local, args.max_tokens, args.model, args.batch_tokens,
                     args.keep_every)
-    meta = {"dataset": args.dataset, "tokenizer": "gpt2", "vocab_size": 50257, "eot_id": 50256, "dtype": "uint16",
+    gpt2 = Tokenizer("gpt2")
+    meta = {"dataset": args.dataset, "tokenizer": "gpt2", "vocab_size": gpt2.vocab_size, "eot_id": gpt2.eot_id,
+            "dtype": "uint16",
             "shard_tokens": args.shard_tokens, "max_tokens": int(args.max_tokens),
             "holdout_docs": DATASETS[args.dataset]["holdout_docs"]}
     for d in filter(None, (local, drive)):

@@ -126,7 +126,7 @@ def chat_samples(model, tok, fmt: ChatFormat, prompts, max_new_tokens, temperatu
     for i, prompt in enumerate(prompts):
         prefix = fmt.prompt(tok, [{"role": "user", "content": prompt}])
         ids = generate_from(model, tok, prefix, s, make_generator(device, seed + i), device, dtype,
-                            stop={fmt.end_id, fmt.eot_id})
+                            stop=set(fmt.special) | {fmt.eot_id})
         out.append(f"USER: {prompt}\nASSISTANT: {tok.decode(ids)}")
     model.train()
     return out
@@ -264,18 +264,14 @@ def main(argv=None):
     writer = CheckpointWriter(run_dir, args.local_ckpt_dir, args.keep_last)
 
     if step == 0 and not args.no_hellaswag:
-        base = GPT(ModelConfig.from_dict({**cfg.to_dict(), "real_vocab_size": tok.vocab_size})).to(device)
-        base.load_state_dict(model.state_dict())
-        base.eval()
         try:
-            r = hellaswag_eval(base, tok, args, device, amp, drive_data)
+            r = hellaswag_eval(model, tok, args, device, amp, drive_data)
             hs_log.write({"step": 0, "model": "base", "n": r["n"], "acc": f"{r['acc']:.5f}",
                           "acc_norm": f"{r['acc_norm']:.5f}"})
             print(f"HellaSwag, base model: acc {r['acc']:.4f} | acc_norm {r['acc_norm']:.4f} ({r['seconds']:.0f}s)")
         except Exception as e:
             print(f"warning: HellaSwag is unavailable ({e}); fine-tuning continues without it")
             args.no_hellaswag = True
-        del base
 
     try:
         compiled, is_compiled = try_compile(model, (micro, args.pad_multiple), device, amp,

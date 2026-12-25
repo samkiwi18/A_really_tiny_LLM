@@ -20,6 +20,7 @@ from export import export
 from model import GPT, add_tokens, get_config
 from sft_data import SFTData, epoch_batches
 from test_sft_data import prepare, smol  # noqa: F401
+from vocab import small_config
 
 CTX = 256
 
@@ -39,22 +40,35 @@ def make_hellaswag(path: Path, n: int = 6):
 
 
 @pytest.fixture
-def sft_env(smol):
+def vocab(request, monkeypatch):
+    full = getattr(request, "param", "mini") == "full"
+    if full:
+        monkeypatch.setenv("LLM_OFFLINE_GPT2", "1")
+    return full
+
+
+@pytest.fixture
+def sft_env(vocab, smol):
+    return build_env(vocab, smol)
+
+
+def build_env(vocab, smol):
     prepare(smol, "d", block_size=CTX - 1)
     tmp = smol["tmp"]
     torch.manual_seed(0)
-    cfg = get_config("small", n_layer=1, n_head=2, d_model=32, block_size=CTX)
+    cfg = small_config(vocab, n_layer=1, n_head=2, d_model=32, block_size=CTX)
     model = GPT(cfg)
     pre_data = tmp / "pretrain_data"
     pre_data.mkdir()
+    gpt2 = Tokenizer("gpt2")
     (pre_data / "meta.json").write_text(json.dumps({"dataset": "fineweb-edu", "tokenizer": "gpt2",
-                                                    "vocab_size": 50257, "eot_id": 50256}))
+                                                    "vocab_size": gpt2.vocab_size, "eot_id": gpt2.eot_id}))
     init = tmp / "pretrain" / "ckpt_0000100.pt"
     init.parent.mkdir()
     torch.save({"model": model.state_dict(), "optimizer": {"not": "loaded"}, "step": 100, "tokens": 12345,
                 "model_config": cfg.to_dict(), "train_config": {"data_dir": str(pre_data)}}, init)
     return {"data": tmp / "d" / "drive", "init": init, "pre_data": pre_data, "hs": make_hellaswag(tmp / "hs.jsonl"),
-            "tmp": tmp, "cfg": cfg}
+            "tmp": tmp, "cfg": cfg, "V": gpt2.vocab_size}
 
 
 def args(env, run, *extra):
@@ -68,7 +82,8 @@ def args(env, run, *extra):
 def test_loss_does_not_depend_on_micro_batches(sft_env):
     data = SFTData(sft_env["data"], "train")
     torch.manual_seed(1)
-    model = add_tokens(GPT(sft_env["cfg"]), 50261)
+    V = sft_env["V"]
+    model = add_tokens(GPT(sft_env["cfg"]), V + 4)
     batch = epoch_batches(data.lengths, 8, 0, 0, 4)[0]
     results = []
     for micro, pad in ((8, 1), (3, 1), (1, 16), (5, 16)):
@@ -82,7 +97,7 @@ def test_loss_does_not_depend_on_micro_batches(sft_env):
         y = torch.where(torch.from_numpy(target[1:]), torch.tensor(ids[1:].astype(np.int64)), IGNORE_INDEX)[None]
         with torch.no_grad():
             logits, _ = model(x)
-        ref_loss += sft.token_loss_sum(logits, y, 50261).item()
+        ref_loss += sft.token_loss_sum(logits, y, V + 4).item()
         ref_n += int(target[1:].sum())
     assert n == ref_n
     for loss, grads in results:
@@ -91,13 +106,17 @@ def test_loss_does_not_depend_on_micro_batches(sft_env):
             assert torch.allclose(g, g0, rtol=1e-4, atol=1e-7)
 
 
-def test_sft_run(sft_env, capsys):
+@pytest.mark.parametrize("vocab", ["mini", pytest.param("full", marks=pytest.mark.slow)], indirect=True)
+def test_sft_run(vocab, sft_env, capsys):
     run = sft_env["tmp"] / "run"
+    V = sft_env["V"]
+    assert V == (50257 if vocab else 512)
     assert sft.main(args(sft_env, run)) == 10
     out = capsys.readouterr().out
     assert "init: ckpt_0000100.pt (pretraining step 100)" in out and "estimated duration for 10 steps" in out
     cfg = json.loads((run / "config.json").read_text())
-    assert cfg["model"]["real_vocab_size"] == 50261 and cfg["warmup_steps"] == 1 and cfg["max_steps"] == 10
+    assert cfg["model"]["real_vocab_size"] == V + 4 and cfg["warmup_steps"] == 1 and cfg["max_steps"] == 10
+    assert cfg["chat"]["tokens"]["user"] == ["<|user|>", V]
     assert [r["step"] for r in rows(run / "val.csv")] == ["0", "5", "10"]
     assert len(rows(run / "train.csv")) == 10
     assert all(0 < float(r["padding"]) < 1 for r in rows(run / "train.csv"))
@@ -118,7 +137,7 @@ def test_sft_run(sft_env, capsys):
     assert ckpt["seen"]["conversations"] == sum(len(b) for b in epoch_batches(lengths, 8, 0, 0, 64)[:10])
     init = torch.load(sft_env["init"], weights_only=False)["model"]["tok_emb.weight"]
     w = ckpt["model"]["tok_emb.weight"]
-    assert w.shape == init.shape and not torch.equal(w[50257:50261], init[50257:50261])
+    assert w.shape == init.shape and not torch.equal(w[V:V + 4], init[V:V + 4])
 
 
 def test_new_rows_start_at_the_mean(sft_env):
@@ -126,8 +145,9 @@ def test_new_rows_start_at_the_mean(sft_env):
     sft.main(args(sft_env, run, "--lr", "0", "--max-steps", "1", "--no-hellaswag"))
     w = torch.load(run / "ckpt_0000001.pt", weights_only=False)["model"]["tok_emb.weight"]
     init = torch.load(sft_env["init"], weights_only=False)["model"]["tok_emb.weight"]
-    assert torch.equal(w[:50257], init[:50257]) and torch.equal(w[50261:], init[50261:])
-    assert torch.allclose(w[50257:50261], init[:50257].mean(0).expand(4, -1))
+    V = sft_env["V"]
+    assert torch.equal(w[:V], init[:V]) and torch.equal(w[V + 4:], init[V + 4:])
+    assert torch.allclose(w[V:V + 4], init[:V].mean(0).expand(4, -1))
 
 
 def test_resume_is_exact_and_independent_of_micro_batch(sft_env, capsys):
@@ -179,10 +199,22 @@ def test_init_from_an_exported_folder(sft_env):
 
 
 def test_init_must_be_a_gpt2_model(sft_env, tmp_path):
-    cfg = get_config("tiny", n_layer=1, n_head=2, d_model=32, block_size=CTX)
+    cfg = get_config("tiny", vocab_size=400, n_layer=1, n_head=2, d_model=32, block_size=CTX)
     bad = tmp_path / "ckpt_0000001.pt"
     torch.save({"model": GPT(cfg).state_dict(), "step": 1, "model_config": cfg.to_dict(), "train_config": {}}, bad)
     a = args(sft_env, tmp_path / "run", "--no-hellaswag")
     a[a.index(str(sft_env["init"]))] = str(bad)
     with pytest.raises(SystemExit, match="GPT-2-tokenizer"):
         sft.main(a)
+
+
+def test_hellaswag_scores_base_and_sft_models_the_same_way(sft_env):
+    examples = hellaswag.load(sft_env["hs"])
+    model = GPT(sft_env["cfg"]).eval()
+    before = hellaswag.evaluate(model, Tokenizer("gpt2"), examples)
+    V = sft_env["V"]
+    add_tokens(model, V + 4)
+    with torch.no_grad():
+        model.tok_emb.weight[V:V + 4] *= 1000.0
+    chat_tok = Tokenizer.from_data_dir(sft_env["data"])
+    assert chat_tok.chat is not None and hellaswag.evaluate(model, chat_tok, examples) == before

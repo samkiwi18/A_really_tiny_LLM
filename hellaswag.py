@@ -144,10 +144,11 @@ def render(tok, ex: dict, block_size: int) -> list[tuple[list[int], int]]:
 @torch.no_grad()
 def evaluate(model, tok, examples: list[dict], device="cpu", amp=nullcontext, batch_examples: int = 8) -> dict:
     """Zero-shot accuracy: acc picks the ending with the highest total log-likelihood, acc_norm the one with the
-    highest mean log-likelihood per ending token. Padded vocabulary entries are excluded from the softmax."""
+    highest mean log-likelihood per ending token. The softmax is over the tokenizer's text vocabulary only:
+    padded rows and chat tokens are excluded, so a base model and its fine-tuned version are scored the same way."""
     was_training = model.training
     model.eval()
-    real = model.cfg.real_vocab_size
+    real = min(model.cfg.real_vocab_size, tok.vocab_size)
     correct = correct_norm = 0
     for i in range(0, len(examples), batch_examples):
         chunk = examples[i:i + batch_examples]
