@@ -42,7 +42,8 @@ def make_hellaswag(path: Path, n: int = 10):
 @pytest.fixture
 def fw(hub, tmp_path):
     drive, local = tmp_path / "drive", tmp_path / "local"
-    write_json(drive.mkdir(parents=True) or drive / "meta.json", {"dataset": "fineweb-edu", "tokenizer": "gpt2"})
+    write_json(drive.mkdir(parents=True) or drive / "meta.json", {"dataset": "fineweb-edu", "tokenizer": "gpt2",
+                                                               "vocab_size": 50257, "eot_id": 50256})
     write_json(drive / "census.json", fineweb.census())
     fineweb.prepare(local, drive, "val", shard_tokens=4_000, workers=2, log_every=0)
     return {"drive": drive, "local": local, "hs": make_hellaswag(tmp_path / "hs.jsonl"), "tmp": tmp_path}
@@ -121,6 +122,26 @@ def test_small_run_resumes_exactly_with_background_copies(fw, capsys):
     model, cfg, info = load_model(res / "snapshot_0000008.pt")
     assert info["data_dir"] == str(fw["drive"]) and load_tokenizer(None, info).kind == "gpt2"
     assert cfg.real_vocab_size == 50257 and info["step"] == 8
+
+    import contextlib, io, zipfile
+    import pretrained
+    from export import export
+    from package_release import package
+    from sample import Settings, generate_one, make_generator
+    with contextlib.redirect_stdout(io.StringIO()):
+        folder = export(res, None, fw["tmp"] / "export")
+    zip_a, sha_a = package(folder, fw["tmp"] / "a" / "fineweb-edu-124m-v2.0.zip")
+    zip_b, sha_b = package(folder, fw["tmp"] / "b" / "fineweb-edu-124m-v2.0.zip")
+    assert sha_a == sha_b
+    zipfile.ZipFile(zip_a).extractall(fw["tmp"] / "unpacked")
+    unpacked = fw["tmp"] / "unpacked" / "fineweb-edu-124m-v2.0"
+    assert sorted(p.name for p in unpacked.iterdir()) == ["config.json", "meta.json", "model.safetensors"]
+    lm = pretrained.load_model(unpacked, device="cpu")
+    assert lm.tokenizer.kind == "gpt2" and lm.model.cfg.padded
+    model, _, info = load_model(res, "cpu")
+    tok = load_tokenizer(None, info)
+    ids = generate_one(model, tok, "In 1492,", Settings(12, 0.8, 50, None, 1, 3), make_generator("cpu", 3), "cpu")
+    assert lm.generate("In 1492,", max_new_tokens=12, seed=3) == "In 1492," + tok.decode(ids)
 
     summary = json.loads((res / "final.json").read_text())
     cpt = summary["chars_per_token"]

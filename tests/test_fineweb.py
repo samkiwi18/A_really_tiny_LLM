@@ -240,6 +240,7 @@ def test_cli_prepare_checks_space_first(hub, tmp_path, monkeypatch, capsys):
     data_main()
     out = capsys.readouterr().out
     assert "fits" in out and "chars/token" in out and "M tok/s" in out
+    assert "census (token_count + one" in out and "vs actual" in out and "difference +0 (+0.0000%)" in out
     meta = json.loads((drive / "meta.json").read_text())
     assert meta["tokenizer"] == "gpt2" and meta["holdout_docs"] == HOLDOUT
     from data import Tokenizer
@@ -268,3 +269,29 @@ def test_worker_errors_reach_the_caller(hub, parquet_files, tmp_path, monkeypatc
     with pytest.raises(Exception):
         prepare(tmp_path / "local", None, "train", workers=2, log_every=0)
     assert not (tmp_path / "local" / "train_000000.bin").exists()
+
+
+def test_census_counts_one_eot_per_document_and_excludes_validation(hub, parquet_files):
+    import pyarrow.parquet as pq
+    counts = [pq.read_table(parquet_files[n], columns=["token_count"]).column(0).to_numpy() for n in
+              sorted(parquet_files)]
+    c = fineweb.census()
+    assert c["val"] == {"docs": HOLDOUT, "tokens": int(counts[0][:HOLDOUT].sum()) + HOLDOUT}
+    train_docs = sum(map(len, counts)) - HOLDOUT
+    assert c["train"] == {"docs": train_docs,
+                          "tokens": int(sum(x.sum() for x in counts) - counts[0][:HOLDOUT].sum()) + train_docs}
+
+
+def test_read_ranges_selects_row_groups(parquet_files, docs):
+    table = fineweb.read_ranges(LocalFileSystem(), str(parquet_files["sample/10BT/001_00000.parquet"]),
+                                ["text", "token_count"], [1, 3])
+    assert table.column("text").to_pylist() == docs[350:400] + docs[450:500]
+
+
+def test_check_subset(hub, parquet_files, docs, monkeypatch, capsys):
+    monkeypatch.setattr(fineweb, "read_subset", lambda spec, name, rgs: fineweb.read_ranges(
+        LocalFileSystem(), str(parquet_files[name]), ["text", "token_count"], rgs))
+    r = fineweb.check_subset(n_docs=70)
+    out = capsys.readouterr().out
+    assert r["docs"] == 70 and r["round_trip_errors"] == 0 and r["count_mismatches"] == 0
+    assert "70/70 documents decode exactly" in out and "first 30 tokens" in out

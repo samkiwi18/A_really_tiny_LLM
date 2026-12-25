@@ -364,6 +364,31 @@ def cmd_tokenizer(args):
     print(f"{len(ids)} tokens: {[tok.decode([i]) for i in ids]}")
 
 
+def run_census(out: Path, copies=()) -> dict:
+    import fineweb
+    census = read_json(out / "census.json")
+    if census is None:
+        t0 = time.time()
+        census = fineweb.census()
+        print(f"census from the token_count column in {time.time() - t0:.0f}s ({census['files']} files)")
+    print(f"census (token_count + one {EOT} per document): "
+          f"train {census['train']['docs']:,} documents, {census['train']['tokens']:,} tokens; "
+          f"validation (held out) {census['val']['docs']:,} documents, {census['val']['tokens']:,} tokens")
+    for d in (out, *copies):
+        Path(d).mkdir(parents=True, exist_ok=True)
+        write_json(Path(d) / "census.json", census)
+    return census
+
+
+def cmd_census(args):
+    run_census(Path(args.dir))
+
+
+def cmd_check_fineweb(args):
+    import fineweb
+    fineweb.check_subset(args.docs, args.examples)
+
+
 def cmd_prepare_fineweb(args):
     import fineweb
     import space
@@ -380,16 +405,7 @@ def cmd_prepare_fineweb(args):
         if old and any(old.get(k) != meta[k] for k in ("dataset", "tokenizer", "shard_tokens", "holdout_docs")):
             raise SystemExit(f"{d} already holds data prepared with different settings: {old}")
         write_json(d / "meta.json", meta)
-    census = next((read_json(d / "census.json") for d in filter(None, (drive, local))
-                   if (d / "census.json").exists()), None)
-    if census is None:
-        t0 = time.time()
-        census = fineweb.census()
-        print(f"census from the token_count column in {time.time() - t0:.0f}s: {census['files']} files, "
-              f"train {census['train']['docs']:,} docs / {census['train']['tokens']:,} tokens, "
-              f"validation {census['val']['docs']:,} docs / {census['val']['tokens']:,} tokens")
-    for d in filter(None, (local, drive)):
-        write_json(d / "census.json", census)
+    census = run_census(drive or local, [local])
     if census["train"]["tokens"] < args.max_tokens:
         print(f"the dataset holds about {census['train']['tokens']:,} training tokens, below the budget of "
               f"{int(args.max_tokens):,}: preparation will stop when the data runs out")
@@ -460,6 +476,11 @@ def cmd_info(args):
         if state.get("chars"):
             line += f", {state['chars'] / max(tokens, 1):.3f} chars/token"
         print(line + f"), complete={state['done']}")
+        census = read_json(d / "census.json")
+        if census and state["done"]:
+            c = census[split]["tokens"]
+            print(f"  census {c:,} tokens vs actual {tokens:,}: difference {tokens - c:+,} ({(tokens - c) / c:+.4%})"
+                  + ("" if state.get("exhausted", True) else " (preparation stopped at the budget)"))
         for i, ses in enumerate(state.get("sessions", [])):
             print(f"  session {i + 1}: {ses['tokens']:,} tokens in {ses['seconds']:.0f}s "
                   f"({ses['tokens'] / max(ses['seconds'], 1e-9) / 1e6:.2f}M tok/s, {ses['workers']} workers, "
@@ -543,6 +564,15 @@ def main():
     r.add_argument("--keep-every", type=int, default=1000)
     add_source_args(r)
     r.set_defaults(fn=cmd_prepare)
+
+    n = sub.add_parser("census", help="fineweb-edu: token counts per split from the token_count column")
+    n.add_argument("--dir", required=True)
+    n.set_defaults(fn=cmd_census)
+
+    f = sub.add_parser("check-fineweb", help="fineweb-edu: tokenize the first documents and compare with token_count")
+    f.add_argument("--docs", type=int, default=1000)
+    f.add_argument("--examples", type=int, default=2)
+    f.set_defaults(fn=cmd_check_fineweb)
 
     s = sub.add_parser("stage", help="copy shards from Drive to local disk")
     s.add_argument("--src", required=True)

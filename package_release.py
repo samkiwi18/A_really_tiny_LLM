@@ -1,10 +1,16 @@
 import argparse
 import hashlib
+import json
 import zipfile
 from pathlib import Path
 
-FILES = ("model.safetensors", "config.json", "tokenizer.json", "tokenizer_meta.json", "meta.json")
+REQUIRED = ("model.safetensors", "config.json", "meta.json")
+OPTIONAL = ("tokenizer.json", "tokenizer_meta.json")
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
 def sha256(path: Path) -> str:
@@ -21,13 +27,16 @@ def package(export_dir: str | Path, out: str | Path) -> tuple[Path, str]:
     Timestamps and permissions are fixed, so the same files always give the same archive and checksum.
     """
     export_dir, out = Path(export_dir), Path(out)
-    missing = [f for f in FILES if not (export_dir / f).exists()]
+    missing = [f for f in REQUIRED if not (export_dir / f).exists()]
+    if read_json(export_dir / "meta.json").get("tokenizer", "bpe") == "bpe":
+        missing += [f for f in OPTIONAL if not (export_dir / f).exists()]
+    files = REQUIRED + tuple(f for f in OPTIONAL if (export_dir / f).exists())
     if missing:
         raise SystemExit(f"{export_dir} is missing {missing}: run export.py first")
     out.parent.mkdir(parents=True, exist_ok=True)
     root = out.name.removesuffix(".zip")
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        for name in FILES:
+        for name in files:
             info = zipfile.ZipInfo(f"{root}/{name}", date_time=FIXED_TIME)
             info.external_attr = 0o644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED

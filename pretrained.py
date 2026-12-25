@@ -6,7 +6,7 @@ from sample import Settings, generate_one, load_tokenizer, make_generator, pick_
 from sample import load_model as load_weights
 
 
-class TinyStoriesModel:
+class PretrainedModel:
     def __init__(self, model, tokenizer, device: str, dtype, info: dict):
         self.model, self.tokenizer, self.device, self.dtype, self.info = model, tokenizer, device, dtype, info
 
@@ -21,9 +21,12 @@ class TinyStoriesModel:
     __call__ = generate
 
 
-def load_model(path: str | Path, device: str = "auto") -> TinyStoriesModel:
+def load_model(path: str | Path, device: str = "auto") -> PretrainedModel:
     """Load an exported folder (model.safetensors, config.json, tokenizer files) or a training checkpoint."""
     device, dtype = pick_device(device)
     model, _, info = load_weights(path, device)
-    return TinyStoriesModel(model, load_tokenizer(None, info), device, dtype, info)
+    return PretrainedModel(model, load_tokenizer(None, info), device, dtype, info)
+
+
+TinyStoriesModel = PretrainedModel
 

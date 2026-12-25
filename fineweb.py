@@ -71,24 +71,71 @@ class RangeFile(io.RawIOBase):
         raise OSError(f"bytes {self.pos}..{self.pos + n} were not fetched")
 
 
-def column_from_ranges(fs, path: str, column: str) -> np.ndarray:
-    """One column of a remote parquet file, fetching only the footer and that column's chunks."""
+def read_ranges(fs, path: str, columns: list[str], row_groups: list[int] | None = None):
+    """Columns of a remote parquet file, fetching only the footer and the chunks of those columns."""
     import pyarrow.parquet as pq
     size = fs.size(path)
     footer_len = int.from_bytes(fs.cat_file(path, start=size - 8, end=size)[:4], "little")
     footer_start = max(0, size - max(8 + footer_len, 1 << 16))
     ranges = {footer_start: fs.cat_file(path, start=footer_start, end=size)}
     md = pq.read_metadata(RangeFile(ranges, size))
-    index = md.schema.to_arrow_schema().get_field_index(column)
+    schema = md.schema.to_arrow_schema()
+    row_groups = list(range(md.num_row_groups)) if row_groups is None else row_groups
     starts, ends = [], []
-    for rg in range(md.num_row_groups):
-        c = md.row_group(rg).column(index)
-        start = min(o for o in (c.dictionary_page_offset, c.data_page_offset) if o)
-        starts.append(start)
-        ends.append(start + c.total_compressed_size)
+    for rg in row_groups:
+        for column in columns:
+            c = md.row_group(rg).column(schema.get_field_index(column))
+            start = min(o for o in (c.dictionary_page_offset, c.data_page_offset) if o)
+            starts.append(start)
+            ends.append(start + c.total_compressed_size)
     ranges.update(zip(starts, fs.cat_ranges([path] * len(starts), starts, ends)))
-    table = pq.ParquetFile(RangeFile(ranges, size), pre_buffer=False).read(columns=[column])
-    return table.column(0).to_numpy()
+    return pq.ParquetFile(RangeFile(ranges, size), pre_buffer=False).read_row_groups(row_groups, columns=columns)
+
+
+def column_from_ranges(fs, path: str, column: str) -> np.ndarray:
+    return read_ranges(fs, path, [column]).column(0).to_numpy()
+
+
+def read_subset(spec: dict, name: str, row_groups: list[int]):
+    from huggingface_hub import HfFileSystem
+    return read_ranges(HfFileSystem(), f"datasets/{spec['path']}/{name}", ["text", "token_count"], row_groups)
+
+
+def check_subset(n_docs: int = 1000, examples: int = 2) -> dict:
+    """Tokenize the first documents of the first file as the preparation does and compare with the dataset's
+    token_count column; check the exact encode-decode round trip."""
+    from data import Tokenizer
+    spec = DATASETS[DATASET]
+    name = hub_files(spec, "train")[0]
+    t0 = time.time()
+    texts, counts, rg = [], [], 0
+    while len(texts) < n_docs:
+        table = read_subset(spec, name, [rg])
+        texts += table.column("text").to_pylist()
+        counts += table.column("token_count").to_pylist()
+        rg += 1
+    texts, counts = texts[:n_docs], counts[:n_docs]
+    read_s = time.time() - t0
+    tok = Tokenizer("gpt2")
+    t0 = time.time()
+    encoded = tok.encode_batch(texts)
+    encode_s = time.time() - t0
+    cleaned = [t.replace(EOT, "") for t in texts]
+    bad_round_trip = [i for i, (t, ids) in enumerate(zip(cleaned, encoded)) if tok.decode(ids) != t]
+    differ = [i for i, (ids, c) in enumerate(zip(encoded, counts)) if len(ids) != c]
+    with_eot = [i for i, t in enumerate(texts) if EOT in t]
+    n_tokens, n_chars = sum(map(len, encoded)) + len(texts), sum(map(len, cleaned))
+    print(f"{len(texts):,} documents of {name} read in {read_s:.1f}s and tokenized in {encode_s:.2f}s")
+    print(f"round trip: {len(texts) - len(bad_round_trip)}/{len(texts)} documents decode exactly")
+    print(f"token count equal to the dataset's token_count for {len(texts) - len(differ)}/{len(texts)} documents"
+          + (f" (differing: {differ[:10]}; containing {EOT}: {with_eot[:10]})" if differ else ""))
+    print(f"{n_tokens:,} tokens including one {EOT} per document, {n_chars:,} characters: "
+          f"{n_chars / n_tokens:.3f} characters per token, {n_tokens / len(texts):.0f} tokens per document")
+    for i in range(min(examples, len(texts))):
+        print(f"--- document {i}: {len(encoded[i])} tokens ---\n{texts[i][:600]}")
+    print("first 30 tokens of document 0:", [tok.decode([t]) for t in encoded[0][:30]])
+    return {"docs": len(texts), "round_trip_errors": len(bad_round_trip), "count_mismatches": len(differ),
+            "chars_per_token": n_chars / n_tokens}
 
 
 def read_token_counts(spec: dict, name: str) -> np.ndarray:
