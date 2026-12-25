@@ -7,7 +7,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from model import GPT, KVCache, ModelConfig, get_config
+from model import GPT, KVCache, ModelConfig, get_config, mask_padded_vocab
 
 
 def micro_config(**overrides) -> ModelConfig:
@@ -20,7 +20,7 @@ def build(cfg: ModelConfig, seed: int = 0) -> GPT:
     return GPT(cfg).eval()
 
 
-@pytest.mark.parametrize("name, low, high", [("tiny", 28e6, 32e6)])
+@pytest.mark.parametrize("name, low, high", [("tiny", 28e6, 32e6), ("small", 120e6, 128e6)])
 def test_param_count(name, low, high):
     with torch.device("meta"):
         model = GPT(get_config(name))
@@ -135,9 +135,54 @@ def test_generate_beyond_context_and_top_k():
     assert out.min() >= 0 and out.max() < cfg.vocab_size
 
 
-def test_config_from_dict_accepts_legacy_keys():
+def test_config_from_dict_loads_tiny_configs():
     d = get_config("tiny").to_dict()
+    v1_export = {k: v for k, v in d.items() if k != "real_vocab_size"}
+    assert ModelConfig.from_dict(v1_export) == get_config("tiny")
     assert ModelConfig.from_dict(d) == get_config("tiny")
-    assert ModelConfig.from_dict({**d, "real_vocab_size": d["vocab_size"]}) == get_config("tiny")
+    assert not get_config("tiny").padded
+
+
+def test_small_preset_real_vocab():
+    cfg = get_config("small")
+    assert (cfg.vocab_size, cfg.real_vocab_size, cfg.block_size) == (50304, 50257, 1024)
+    assert (cfg.n_layer, cfg.n_head, cfg.d_model) == (12, 12, 768) and cfg.padded
+    assert ModelConfig.from_dict(cfg.to_dict()) == cfg
     with pytest.raises(AssertionError):
-        ModelConfig.from_dict({**d, "real_vocab_size": d["vocab_size"] - 1})
+        ModelConfig(vocab_size=100, real_vocab_size=101)
+
+
+def test_mask_padded_vocab():
+    logits = torch.zeros(3, 10)
+    logits[:, 8:] = 100.0
+    masked = mask_padded_vocab(logits, 8)
+    assert torch.isinf(masked[:, 8:]).all() and (masked[:, :8] == 0).all()
+    assert logits[:, 8:].eq(100.0).all()
+    assert mask_padded_vocab(logits, 10) is logits
+
+
+def test_generate_never_samples_padded_tokens():
+    cfg = micro_config(vocab_size=256, real_vocab_size=200)
+    model = build(cfg)
+    with torch.no_grad():
+        model.tok_emb.weight[200:] *= 50.0
+    prompt = torch.zeros(4, 1, dtype=torch.long)
+    greedy = model.generate(prompt, max_new_tokens=50, temperature=0.0)
+    hot = model.generate(prompt, max_new_tokens=50, temperature=100.0,
+                         generator=torch.Generator().manual_seed(7))
+    assert greedy.max() < 200 and hot.max() < 200
+
+
+def test_loss_ignores_padded_logits():
+    padded = build(micro_config(vocab_size=256, real_vocab_size=200))
+    x = torch.randint(0, 200, (2, 16), generator=torch.Generator().manual_seed(0))
+    y = torch.randint(0, 200, (2, 16), generator=torch.Generator().manual_seed(1))
+    logits, loss = padded(x, y)
+    assert logits.size(-1) == 256
+    expected = torch.nn.functional.cross_entropy(logits[..., :200].reshape(-1, 200), y.reshape(-1))
+    assert loss.item() == pytest.approx(expected.item(), rel=1e-6)
+    loss.backward()
+    with torch.no_grad():
+        padded.tok_emb.weight[200:] *= 50.0
+        assert padded(x, y)[1].item() == pytest.approx(loss.item(), rel=1e-6)
+    assert padded.tok_emb.weight.grad[200:].abs().max() == 0

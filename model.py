@@ -9,6 +9,7 @@ import torch.nn.functional as F
 @dataclass
 class ModelConfig:
     vocab_size: int = 8192
+    real_vocab_size: int | None = None
     block_size: int = 512
     n_layer: int = 8
     n_head: int = 8
@@ -23,13 +24,17 @@ class ModelConfig:
         assert (self.d_model // self.n_head) % 2 == 0, "head_dim must be even for RoPE"
         if self.mlp_hidden is None:
             self.mlp_hidden = 64 * math.ceil(8 * self.d_model / 3 / 64)
+        if self.real_vocab_size is None:
+            self.real_vocab_size = self.vocab_size
+        assert self.real_vocab_size <= self.vocab_size, "real_vocab_size cannot exceed vocab_size"
 
     @classmethod
     def from_dict(cls, d: dict) -> "ModelConfig":
-        d = dict(d)
-        legacy = d.pop("real_vocab_size", None)
-        assert legacy in (None, d.get("vocab_size", cls.vocab_size)), "padded vocabularies are not supported"
         return cls(**d)
+
+    @property
+    def padded(self) -> bool:
+        return self.real_vocab_size < self.vocab_size
 
     @property
     def head_dim(self) -> int:
@@ -41,6 +46,7 @@ class ModelConfig:
 
 PRESETS = {
     "tiny": dict(vocab_size=8192, block_size=512, n_layer=8, n_head=8, d_model=512),
+    "small": dict(vocab_size=50304, real_vocab_size=50257, block_size=1024, n_layer=12, n_head=12, d_model=768),
 }
 
 
@@ -202,7 +208,8 @@ class GPT(nn.Module):
         logits = self.lm_head(x)
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-1)
+            real = logits[..., :self.cfg.real_vocab_size] if self.cfg.padded else logits
+            loss = F.cross_entropy(real.float().reshape(-1, real.size(-1)), targets.reshape(-1), ignore_index=-1)
         return logits, loss
 
     def configure_optimizer(self, lr: float, weight_decay: float, betas=(0.9, 0.95), device_type: str = "cuda"):
@@ -239,6 +246,7 @@ class GPT(nn.Module):
             return logits[:, -1], cache
 
         def sample(logits):
+            logits = mask_padded_vocab(logits, self.cfg.real_vocab_size)
             return sample_next(logits, temperature, top_k, generator, top_p=top_p)
 
         logits, cache = prefill(idx[:, -block:])
@@ -255,6 +263,14 @@ class GPT(nn.Module):
             else:
                 logits, _ = self(next_tok, cache=cache)
                 logits = logits[:, -1]
+
+
+def mask_padded_vocab(logits, real_vocab_size: int):
+    if real_vocab_size >= logits.size(-1):
+        return logits
+    logits = logits.float().clone()
+    logits[..., real_vocab_size:] = float("-inf")
+    return logits
 
 
 def sample_next(logits, temperature: float, top_k: int | None, generator=None, top_p: float | None = None):

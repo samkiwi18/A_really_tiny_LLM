@@ -37,6 +37,16 @@ def test_tokenizer_roundtrip(tokenizer):
     assert tokenizer.eot_id not in tokenizer.encode(f"before {EOT} after")
 
 
+def test_gpt2_tokenizer(tmp_path):
+    tok = Tokenizer("gpt2")
+    assert tok.vocab_size == 50257 and tok.eot_id == 50256
+    assert tok.decode(tok.encode("Hello world")) == "Hello world"
+    assert tok.eot_id not in tok.encode(f"before {EOT} after")
+    assert tok.decode(tok.encode("Hello") + [50300]) == "Hello"
+    (tmp_path / "meta.json").write_text(json.dumps({"tokenizer": "gpt2"}))
+    assert Tokenizer.from_data_dir(tmp_path).kind == "gpt2"
+
+
 def test_tokenizer_from_data_dir(tokenizer, tmp_path):
     (tmp_path / "tokenizer.json").write_text(tokenizer._tok.to_str())
     tok = Tokenizer.from_data_dir(tmp_path)

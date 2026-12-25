@@ -36,20 +36,32 @@ def read_json(path: Path, default=None):
 
 
 class Tokenizer:
-    kind = "bpe"
-
-    def __init__(self, path: str | Path):
-        from tokenizers import Tokenizer as HFTokenizer
-        self._tok = HFTokenizer.from_file(str(path))
-        self.eot_id = self._tok.token_to_id(EOT)
-        self.vocab_size = self._tok.get_vocab_size()
+    def __init__(self, kind: str, path: str | Path | None = None):
+        self.kind = kind
+        if kind == "gpt2":
+            import tiktoken
+            self._enc = tiktoken.get_encoding("gpt2")
+            self.eot_id = self._enc.eot_token
+            self.vocab_size = self._enc.n_vocab
+        elif kind == "bpe":
+            from tokenizers import Tokenizer as HFTokenizer
+            self._tok = HFTokenizer.from_file(str(path))
+            self.eot_id = self._tok.token_to_id(EOT)
+            self.vocab_size = self._tok.get_vocab_size()
+        else:
+            raise ValueError(f"unknown tokenizer kind {kind!r}")
 
     @classmethod
     def from_data_dir(cls, data_dir: str | Path) -> "Tokenizer":
-        return cls(Path(data_dir) / "tokenizer.json")
+        data_dir = Path(data_dir)
+        meta = read_json(data_dir / "meta.json") or {}
+        kind = meta.get("tokenizer", "bpe")
+        return cls(kind, data_dir / "tokenizer.json" if kind == "bpe" else None)
 
-    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+    def encode_batch(self, texts: list[str], num_threads: int | None = None) -> list[list[int]]:
         texts = [t.replace(EOT, "") for t in texts]
+        if self.kind == "gpt2":
+            return self._enc.encode_ordinary_batch(texts, num_threads=num_threads or os.cpu_count() or 1)
         return [e.ids for e in self._tok.encode_batch(texts, add_special_tokens=False)]
 
     def encode(self, text: str) -> list[int]:
@@ -57,6 +69,8 @@ class Tokenizer:
 
     def decode(self, ids) -> str:
         ids = [int(i) for i in ids]
+        if self.kind == "gpt2":
+            return self._enc.decode([i for i in ids if i < self.vocab_size])
         return self._tok.decode(ids, skip_special_tokens=False)
 
 
@@ -74,7 +88,7 @@ def train_bpe(texts, vocab_size: int, out_path: str | Path, length: int | None =
     )
     tok.train_from_iterator(texts, trainer=trainer, length=length)
     tok.save(str(out_path))
-    return Tokenizer(out_path)
+    return Tokenizer("bpe", out_path)
 
 
 def hub_files(spec: dict, split: str) -> list[str]:
@@ -303,7 +317,7 @@ def cmd_tokenizer(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / "tokenizer.json").exists() and not args.force:
-        tok = Tokenizer(out / "tokenizer.json")
+        tok = Tokenizer("bpe", out / "tokenizer.json")
         print(f"{out / 'tokenizer.json'} already exists ({tok.vocab_size} tokens), keeping it; use --force to retrain")
         return
     if args.force and shard_files(out, "train") + shard_files(out, "val"):
@@ -326,7 +340,7 @@ def cmd_prepare(args):
     out.mkdir(parents=True, exist_ok=True)
     if not (out / "tokenizer.json").exists():
         raise SystemExit(f"missing {out / 'tokenizer.json'}: run the tokenizer command first")
-    tok = Tokenizer(out / "tokenizer.json")
+    tok = Tokenizer("bpe", out / "tokenizer.json")
     meta = {"dataset": args.dataset, "tokenizer": tok.kind, "vocab_size": tok.vocab_size, "eot_id": tok.eot_id,
             "dtype": "uint16", "shard_tokens": args.shard_tokens, "max_docs": args.max_docs}
     old = read_json(out / "meta.json")
