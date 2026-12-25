@@ -119,9 +119,18 @@ source .venv/bin/activate
 
 ### Tests
 
+The tests run on CPU without network access, on synthetic data. They need the development requirements:
+
 ```bash
-python -m pytest -v tests    # CPU, about 15 s (or: make test)
+pip install -r requirements-dev.txt
+python -m pytest tests                          # default suite, sequential
+python -m pytest -n 4 tests                     # the same in 4 parallel processes (pytest-xdist; or: make test)
+python -m pytest -n 4 tests -m "slow or not slow"   # also the slow tests (or: make test-all)
 ```
+
+Tests marked `slow` (end-to-end runs with the full GPT-2 vocabulary) are excluded by default by `pytest.ini`;
+the others use a reduced stand-in of the GPT-2 tokenizer with 512 ids. With `-n`, each process limits PyTorch
+to two threads.
 
 ### Data preparation
 

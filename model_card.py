@@ -115,8 +115,8 @@ def card(export_dir, run_dir, version: str, name: str) -> str:
         "",
         "## Licenses",
         "",
-        "Code and weights: MIT. Pretraining data: FineWeb-Edu (ODC-By 1.0). Fine-tuning data: smol-smoltalk "
-        "(Apache-2.0).",
+        "Code and weights: MIT. Pretraining data: FineWeb-Edu (ODC-By 1.0); its use is also subject to the Common "
+        "Crawl Terms of Use. Fine-tuning data: smol-smoltalk (Apache-2.0).",
         "",
     ]
     return "\n".join(lines)

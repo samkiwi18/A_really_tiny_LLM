@@ -5,6 +5,9 @@ import pytest
 
 os.environ["LLM_OFFLINE_GPT2"] = "mini"
 os.environ["HF_HUB_OFFLINE"] = "1"
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    import torch
+    torch.set_num_threads(2)
 
 _connect = socket.socket.connect
 
