@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from fsspec.implementations.local import LocalFileSystem
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,8 +37,10 @@ def parquet_files(docs, tmp_path_factory):
     for k, n in enumerate(ROWS):
         name = f"sample/10BT/{k:03d}_00000.parquet"
         path = d / f"{k:03d}.parquet"
-        pq.write_table(pa.table({"text": docs[start:start + n], "id": list(range(start, start + n))}), path,
-                       row_group_size=50)
+        counts = [len(ids) for ids in gpt2_encoding().encode_ordinary_batch(
+            [t.replace(EOT, "") for t in docs[start:start + n]])]
+        pq.write_table(pa.table({"text": docs[start:start + n], "id": list(range(start, start + n)),
+                                 "token_count": counts}), path, row_group_size=50)
         files[name] = path
         start += n
     return files
@@ -59,6 +62,8 @@ def hub(parquet_files, monkeypatch):
         return dst
 
     monkeypatch.setattr(fineweb, "hub_files", lambda spec, split: sorted(parquet_files))
+    monkeypatch.setattr(fineweb, "read_token_counts", lambda spec, name: fineweb.column_from_ranges(
+        LocalFileSystem(), str(parquet_files[name]), "token_count"))
     monkeypatch.setattr(fineweb, "download_file", download)
     monkeypatch.setattr(fineweb, "DOWNLOAD_RETRIES", 0)
     monkeypatch.setitem(DATASETS["fineweb-edu"], "holdout_docs", HOLDOUT)

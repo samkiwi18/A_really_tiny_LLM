@@ -1,10 +1,12 @@
+import io
+import math
 import os
 import queue
 import shutil
 import threading
 import time
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from multiprocessing import get_all_start_methods, get_context
 from pathlib import Path
 
@@ -38,6 +40,93 @@ def load_state(local_dir: Path, drive_dir: Path | None, split: str) -> dict:
 def download_file(spec: dict, name: str, dest_dir: Path) -> Path:
     from huggingface_hub import hf_hub_download
     return Path(hf_hub_download(spec["path"], name, repo_type="dataset", local_dir=dest_dir))
+
+
+class RangeFile(io.RawIOBase):
+    """A read-only file of known size whose content is only the byte ranges fetched beforehand."""
+
+    def __init__(self, ranges: dict[int, bytes], size: int):
+        self.ranges, self.size, self.pos = sorted(ranges.items()), size, 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        self.pos = {io.SEEK_SET: 0, io.SEEK_CUR: self.pos, io.SEEK_END: self.size}[whence] + offset
+        return self.pos
+
+    def readinto(self, buf):
+        n = min(len(buf), self.size - self.pos)
+        for start, data in self.ranges:
+            if start <= self.pos and self.pos + n <= start + len(data):
+                buf[:n] = data[self.pos - start:self.pos - start + n]
+                self.pos += n
+                return n
+        raise OSError(f"bytes {self.pos}..{self.pos + n} were not fetched")
+
+
+def column_from_ranges(fs, path: str, column: str) -> np.ndarray:
+    """One column of a remote parquet file, fetching only the footer and that column's chunks."""
+    import pyarrow.parquet as pq
+    size = fs.size(path)
+    footer_len = int.from_bytes(fs.cat_file(path, start=size - 8, end=size)[:4], "little")
+    footer_start = max(0, size - max(8 + footer_len, 1 << 16))
+    ranges = {footer_start: fs.cat_file(path, start=footer_start, end=size)}
+    md = pq.read_metadata(RangeFile(ranges, size))
+    index = md.schema.to_arrow_schema().get_field_index(column)
+    starts, ends = [], []
+    for rg in range(md.num_row_groups):
+        c = md.row_group(rg).column(index)
+        start = min(o for o in (c.dictionary_page_offset, c.data_page_offset) if o)
+        starts.append(start)
+        ends.append(start + c.total_compressed_size)
+    ranges.update(zip(starts, fs.cat_ranges([path] * len(starts), starts, ends)))
+    table = pq.ParquetFile(RangeFile(ranges, size), pre_buffer=False).read(columns=[column])
+    return table.column(0).to_numpy()
+
+
+def read_token_counts(spec: dict, name: str) -> np.ndarray:
+    from huggingface_hub import HfFileSystem
+    return column_from_ranges(HfFileSystem(), f"datasets/{spec['path']}/{name}", "token_count")
+
+
+def census(threads: int = 8) -> dict:
+    """GPT-2 tokens per split from the dataset's token_count column (plus one end-of-text token per document),
+    read without downloading the text."""
+    spec = DATASETS[DATASET]
+    names = hub_files(spec, "train")
+    with ThreadPoolExecutor(threads) as ex:
+        counts = list(ex.map(lambda n: read_token_counts(spec, n), names))
+    holdout = spec["holdout_docs"]
+    val = counts[0][:holdout]
+    train = [counts[0][holdout:]] + counts[1:]
+    out = {"files": len(names),
+           "val": {"docs": int(len(val)), "tokens": int(val.sum() + len(val))},
+           "train": {"docs": int(sum(map(len, train))), "tokens": int(sum(c.sum() + len(c) for c in train))}}
+    return out
+
+
+def available_sequences(local_dir, drive_dir, seq_len: int, shard_tokens: int = SHARD_TOKENS,
+                        margin: float = 0.002) -> tuple[int, str]:
+    """Training sequences of seq_len tokens the data provides: exact once preparation is complete, otherwise a
+    conservative estimate from the census."""
+    states = [read_json(state_path(d, "train")) for d in (local_dir, drive_dir) if d]
+    done = [s for s in states if s and s["done"]]
+    if done:
+        return sum((r["tokens"] - 1) // seq_len for r in done[0]["shards"]), "prepared shards"
+    info = next((read_json(Path(d) / "census.json") for d in (drive_dir, local_dir)
+                 if d and (Path(d) / "census.json").exists()), None)
+    if info is None:
+        raise SystemExit("neither a complete preparation nor census.json found: run the prepare command first")
+    tokens = info["train"]["tokens"] * (1 - margin)
+    shards = math.ceil(tokens / shard_tokens)
+    return int(tokens // seq_len) - shards, f"census estimate (minus {margin:.1%})"
 
 
 class Downloader:
@@ -339,6 +428,9 @@ def prepare(local_dir, drive_dir=None, split: str = "train", max_tokens: float |
         copier.state["sessions"] = state["sessions"]
         write_json(state_path(drive_dir, split), copier.state)
     write_json(state_path(local_dir, split), state)
+    if budget is not None and state["exhausted"] and state["tokens"] < budget:
+        print(f"[{split}] the dataset ran out at {state['tokens']:,} tokens, below the budget of {budget:,}: "
+              f"training will use the {state['tokens']:,} available")
     rate = session["tokens"] / max(session["seconds"], 1e-9)
     print(f"[{split}] done: {state['tokens']:,} tokens, {state['docs']:,} docs in {len(state['shards'])} shards; "
           f"this session {session['tokens']:,} tokens in {session['seconds']:.0f}s = {rate / 1e6:.2f}M tok/s "

@@ -57,8 +57,10 @@ def read_weights(source) -> tuple[dict, ModelConfig, dict]:
     ckpt = torch.load(source, map_location="cpu", mmap=True, weights_only=False)
     state = {k.removeprefix("_orig_mod."): v for k, v in ckpt["model"].items()}
     train_cfg = ckpt.get("train_config", {})
+    dirs = [d for d in (train_cfg.get("stage_dir"), train_cfg.get("data_dir")) if d]
+    data_dir = next((d for d in dirs if (Path(d) / "meta.json").exists()), dirs[0] if dirs else None)
     info = {"name": source.name, "path": source, "kind": "checkpoint", "step": ckpt["step"],
-            "tokens": ckpt.get("tokens"), "data_dir": train_cfg.get("stage_dir") or train_cfg.get("data_dir")}
+            "tokens": ckpt.get("tokens"), "data_dir": data_dir}
     return state, ModelConfig.from_dict(ckpt["model_config"]), info
 
 

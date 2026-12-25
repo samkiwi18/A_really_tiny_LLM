@@ -42,11 +42,14 @@ GPT2_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|
 
 
 def gpt2_encoding():
-    """The GPT-2 encoding; with LLM_OFFLINE_GPT2 set, a byte-level stand-in with the same EOT id (for tests)."""
+    """The GPT-2 encoding; with LLM_OFFLINE_GPT2 set, an offline stand-in with the same ids and EOT (for tests)."""
     import tiktoken
     if os.environ.get("LLM_OFFLINE_GPT2"):
-        return tiktoken.Encoding("gpt2-bytes", pat_str=GPT2_PATTERN,
-                                 mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={EOT: 50256})
+        ranks = {bytes([i]): i for i in range(256)}
+        pairs = (bytes([a, b]) for a in range(256) for b in range(256))
+        ranks.update((pair, 256 + i) for i, pair in zip(range(50256 - 256), pairs))
+        return tiktoken.Encoding("gpt2-bytes", pat_str=GPT2_PATTERN, mergeable_ranks=ranks,
+                                 special_tokens={EOT: 50256})
     return tiktoken.get_encoding("gpt2")
 
 
@@ -377,6 +380,19 @@ def cmd_prepare_fineweb(args):
         if old and any(old.get(k) != meta[k] for k in ("dataset", "tokenizer", "shard_tokens", "holdout_docs")):
             raise SystemExit(f"{d} already holds data prepared with different settings: {old}")
         write_json(d / "meta.json", meta)
+    census = next((read_json(d / "census.json") for d in filter(None, (drive, local))
+                   if (d / "census.json").exists()), None)
+    if census is None:
+        t0 = time.time()
+        census = fineweb.census()
+        print(f"census from the token_count column in {time.time() - t0:.0f}s: {census['files']} files, "
+              f"train {census['train']['docs']:,} docs / {census['train']['tokens']:,} tokens, "
+              f"validation {census['val']['docs']:,} docs / {census['val']['tokens']:,} tokens")
+    for d in filter(None, (local, drive)):
+        write_json(d / "census.json", census)
+    if census["train"]["tokens"] < args.max_tokens:
+        print(f"the dataset holds about {census['train']['tokens']:,} training tokens, below the budget of "
+              f"{int(args.max_tokens):,}: preparation will stop when the data runs out")
     for split in args.splits:
         for attempt in range(args.retries + 1):
             try:

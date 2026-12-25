@@ -3,9 +3,12 @@ import csv
 import json
 import math
 import os
+import queue
 import random
 import re
+import shutil
 import statistics
+import threading
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -13,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from data import ShardLoader, Tokenizer, shard_files, stage_shards
+from data import ShardLoader, Tokenizer, read_json, shard_files, stage_shards
 from model import GPT, ModelConfig, get_config
 
 PEAK_FLOPS = [
@@ -95,25 +98,94 @@ def list_checkpoints(run_dir: Path) -> list[tuple[int, bool, Path]]:
     return sorted(found)
 
 
-def save_checkpoint(run_dir: Path, state: dict, permanent: bool, keep_last: int) -> Path:
-    name = f"ckpt_{'decay_' if permanent else ''}{state['step']:07d}.pt"
-    path = run_dir / name
-    tmp = run_dir / (name + ".tmp")
-    torch.save(state, tmp)
+def checkpoint_name(step: int, kind: str) -> str:
+    return {"regular": f"ckpt_{step:07d}.pt", "decay": f"ckpt_decay_{step:07d}.pt",
+            "snapshot": f"snapshot_{step:07d}.pt"}[kind]
+
+
+def rotate(run_dir: Path, keep_last: int) -> int:
+    regular = [p for _, perm, p in list_checkpoints(run_dir) if not perm]
+    freed = 0
+    for old in regular[:-keep_last]:
+        freed += old.stat().st_size
+        old.unlink(missing_ok=True)
+    return freed
+
+
+def atomic_save(obj, path: Path):
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
     os.replace(tmp, path)
-    if not permanent:
-        regular = [p for _, perm, p in list_checkpoints(run_dir) if not perm]
-        for old in regular[:-keep_last]:
-            old.unlink(missing_ok=True)
-    return path
 
 
-def save_snapshot(run_dir: Path, state: dict) -> Path:
-    name = f"snapshot_{state['step']:07d}.pt"
-    tmp = run_dir / (name + ".tmp")
-    torch.save(state, tmp)
-    os.replace(tmp, run_dir / name)
-    return run_dir / name
+def atomic_copy(src: Path, dst: Path, retries: int = 5, wait: float = 30.0):
+    for attempt in range(retries + 1):
+        try:
+            tmp = dst.with_name(dst.name + ".tmp")
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+            return
+        except OSError as e:
+            if attempt == retries:
+                raise
+            print(f"copy of {src.name} to {dst.parent} failed ({e!r}); retrying in {wait:.0f}s")
+            time.sleep(wait)
+
+
+class CheckpointWriter:
+    """Writes checkpoints and snapshots into run_dir (Drive). With a local directory, each file is written there
+    first and copied to run_dir by a background thread; it counts as saved, and older regular checkpoints are
+    rotated out, only once the copy is complete, so run_dir always holds complete files only."""
+
+    def __init__(self, run_dir: Path, local_dir: Path | None, keep_last: int):
+        self.run_dir, self.keep_last = Path(run_dir), keep_last
+        self.local_dir = Path(local_dir) if local_dir else None
+        self.freed, self.error, self.copy_s = 0, None, 0.0
+        if self.local_dir:
+            self.local_dir.mkdir(parents=True, exist_ok=True)
+            for stale in self.local_dir.glob("*.pt*"):
+                stale.unlink()
+            self.q = queue.Queue()
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def save(self, obj: dict, kind: str) -> str:
+        if self.error:
+            raise RuntimeError(f"copying a checkpoint to {self.run_dir} failed: {self.error!r}")
+        name = checkpoint_name(obj["step"], kind)
+        if self.local_dir is None:
+            atomic_save(obj, self.run_dir / name)
+            self._done(kind)
+            return name
+        atomic_save(obj, self.local_dir / name)
+        self.q.put((name, kind))
+        return name + " (copying to Drive in the background)"
+
+    def _done(self, kind: str):
+        if kind == "regular":
+            self.freed += rotate(self.run_dir, self.keep_last)
+
+    def _run(self):
+        while (item := self.q.get()) is not None:
+            name, kind = item
+            src = self.local_dir / name
+            try:
+                if self.error is None:
+                    t0 = time.time()
+                    atomic_copy(src, self.run_dir / name)
+                    self.copy_s += time.time() - t0
+                    self._done(kind)
+            except Exception as e:
+                self.error = e
+            finally:
+                src.unlink(missing_ok=True)
+
+    def close(self):
+        if self.local_dir:
+            self.q.put(None)
+            self.thread.join()
+        if self.error:
+            raise RuntimeError(f"copying a checkpoint to {self.run_dir} failed: {self.error!r}")
 
 
 def rng_state() -> dict:
@@ -173,6 +245,10 @@ def evaluate(model, loader, batches: int, device, amp) -> float:
     return total.item() / batches
 
 
+def bits_per_char(loss: float, chars_per_token: float | None) -> float:
+    return loss / math.log(2) / chars_per_token if chars_per_token else float("nan")
+
+
 @torch.no_grad()
 def generate_samples(model, tok: Tokenizer, prompt: str, n: int, max_new_tokens: int, temperature: float,
                      top_k: int, device, amp, seed: int) -> list[str]:
@@ -214,27 +290,42 @@ def try_compile(model, batch_shape, device, amp, enabled: bool):
         return model, False
 
 
+PRESET_DEFAULTS = {
+    "tiny": dict(batch_tokens=131072, max_tokens=0.7e9, lr=1e-3, warmup_steps=300, keep_last=2, keep_every=0,
+                 sample_prompt=["Once upon a time"], snapshot_dtype="float32", hellaswag_every=0),
+    "small": dict(batch_tokens=524288, max_tokens=10e9, lr=6e-4, warmup_steps=715, keep_last=1, keep_every=1000,
+                  sample_prompt=["The theory of relativity", "In 1492,", "Photosynthesis is"],
+                  snapshot_dtype="bfloat16", hellaswag_every=1000),
+}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train the GPT model with WSD schedule and resumable checkpoints.")
-    p.add_argument("--model", default="tiny", choices=["tiny", "small"])
+    p.add_argument("--model", default=None, choices=list(PRESET_DEFAULTS),
+                   help="preset; also selects the defaults marked [preset] (default: tiny, or the checkpoint's)")
     p.add_argument("--override", nargs="*", default=[], metavar="KEY=VALUE", help="model config overrides")
-    p.add_argument("--data-dir", required=True)
-    p.add_argument("--stage-dir", default=None, help="copy shards here (local disk) before training")
+    p.add_argument("--data-dir", required=True, help="data directory (for FineWeb-Edu: the one on Drive)")
+    p.add_argument("--stage-dir", default=None,
+                   help="local disk directory: shards are copied (TinyStories) or staged lazily (FineWeb-Edu) here")
     p.add_argument("--run-dir", required=True)
+    p.add_argument("--local-ckpt-dir", default=None,
+                   help="write checkpoints here first and copy them to --run-dir in the background")
     p.add_argument("--resume-from", default=None, help="checkpoint to resume from instead of the latest in run-dir")
     p.add_argument("--device", default="auto", choices=["auto", "cpu"])
     p.add_argument("--peak-tflops", type=float, default=None, help="override the GPU peak used for MFU")
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--deterministic", action="store_true")
     p.add_argument("--seed", type=int, default=1337)
+    p.add_argument("--data-wait-timeout", type=float, default=4 * 3600,
+                   help="seconds to wait for a shard still in preparation")
 
-    p.add_argument("--batch-tokens", type=int, default=131072)
+    p.add_argument("--batch-tokens", type=int, default=None, help="[preset] tokens per optimizer step")
     p.add_argument("--micro-batch", type=int, default=None)
-    p.add_argument("--max-tokens", type=float, default=0.7e9)
+    p.add_argument("--max-tokens", type=float, default=None, help="[preset] training token budget")
     p.add_argument("--max-steps", type=int, default=None, help="overrides --max-tokens")
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--lr", type=float, default=None, help="[preset] peak learning rate")
     p.add_argument("--final-lr", type=float, default=0.0)
-    p.add_argument("--warmup-steps", type=int, default=300)
+    p.add_argument("--warmup-steps", type=int, default=None, help="[preset]")
     p.add_argument("--decay-frac", type=float, default=0.2)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--beta1", type=float, default=0.9)
@@ -245,19 +336,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-interval", type=int, default=250)
     p.add_argument("--eval-batches", type=int, default=50)
     p.add_argument("--eval-batch-size", type=int, default=16)
-    p.add_argument("--samples", type=int, default=2)
-    p.add_argument("--sample-prompt", default="Once upon a time")
+    p.add_argument("--samples", type=int, default=2, help="samples per prompt")
+    p.add_argument("--sample-prompt", nargs="+", default=None, help="[preset] prompts for the periodic samples")
     p.add_argument("--sample-tokens", type=int, default=200)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top-k", type=int, default=50)
+    p.add_argument("--hellaswag-every", type=int, default=None,
+                   help="[preset] HellaSwag on a fixed subset every N steps, on the full set at the end (0: off)")
+    p.add_argument("--hellaswag-subset", type=int, default=1000)
+    p.add_argument("--hellaswag-file", default=None, help="default: downloaded once into --data-dir")
+    p.add_argument("--hellaswag-batch", type=int, default=8, help="examples per forward pass")
 
     p.add_argument("--ckpt-interval-min", type=float, default=20.0)
-    p.add_argument("--keep-last", type=int, default=2)
-    p.add_argument("--keep-every", type=int, default=0,
-                   help="also save a weights-only snapshot_XXXXXXX.pt every N steps, never deleted (0: off)")
+    p.add_argument("--keep-last", type=int, default=None, help="[preset] regular checkpoints kept")
+    p.add_argument("--keep-every", type=int, default=None,
+                   help="[preset] also save a weights-only snapshot_XXXXXXX.pt every N steps, never deleted (0: off)")
+    p.add_argument("--snapshot-dtype", default=None, choices=["float32", "bfloat16"], help="[preset]")
     p.add_argument("--halt-at-step", type=int, default=None, help="save a checkpoint and stop at this step")
     p.add_argument("--estimate-tokens", type=float, default=None,
-                   help="token budget for the duration estimate (default: --max-tokens)")
+                   help="token budget for the duration estimate (default: the planned run)")
     return p
 
 
@@ -279,10 +376,6 @@ def main(argv=None):
 
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    data_dir = stage_shards(args.data_dir, args.stage_dir) if args.stage_dir else Path(args.data_dir)
-    train_files, val_files = shard_files(data_dir, "train"), shard_files(data_dir, "val")
-    tok = Tokenizer.from_data_dir(data_dir)
-
     ckpt_path = Path(args.resume_from) if args.resume_from else None
     if ckpt_path is None:
         existing = list_checkpoints(run_dir)
@@ -295,13 +388,30 @@ def main(argv=None):
         if newer:
             raise SystemExit(f"{run_dir} already holds later checkpoints {newer}: "
                              "use a new --run-dir when resuming from an earlier checkpoint")
+    old = ckpt["train_config"] if ckpt else {}
+    explicit_max_steps = args.max_steps is not None
+    args.model = args.model or old.get("model") or "tiny"
+    for key, value in PRESET_DEFAULTS[args.model].items():
+        if getattr(args, key) is None:
+            setattr(args, key, old.get(key, value) if ckpt else value)
+
+    meta = read_json(Path(args.data_dir) / "meta.json") or {}
+    stream = meta.get("tokenizer") == "gpt2"
+    if stream:
+        from fineweb import ShardStream, available_sequences, state_path
+        drive_data = Path(args.data_dir)
+        local_data = Path(args.stage_dir) if args.stage_dir else drive_data
+        remote = drive_data if local_data.resolve() != drive_data.resolve() else None
+        tok = Tokenizer.from_data_dir(drive_data)
+    else:
+        data_dir = stage_shards(args.data_dir, args.stage_dir) if args.stage_dir else Path(args.data_dir)
+        train_files, val_files = shard_files(data_dir, "train"), shard_files(data_dir, "val")
+        tok = Tokenizer.from_data_dir(data_dir)
 
     if ckpt:
         cfg = ModelConfig.from_dict(ckpt["model_config"])
-        preset = ckpt["train_config"].get("model", args.model)
     else:
         cfg = get_config(args.model, **parse_overrides(args.override))
-        preset = args.model
     if tok.vocab_size != cfg.real_vocab_size:
         raise SystemExit(f"the tokenizer has {tok.vocab_size} tokens but the model expects {cfg.real_vocab_size}: "
                          f"pass --override vocab_size={tok.vocab_size}")
@@ -312,20 +422,50 @@ def main(argv=None):
     if args.micro_batch:
         micro = args.micro_batch
     elif device == "cuda":
-        micro = choose_micro_batch(preset, dev["mem"], T, global_seqs)
+        micro = choose_micro_batch(args.model, dev["mem"], T, global_seqs)
     else:
         micro = min(global_seqs, 4)
     assert global_seqs % micro == 0, f"micro-batch {micro} must divide {global_seqs} sequences per step"
     accum = global_seqs // micro
     tokens_per_step = global_seqs * T
-    max_steps = args.max_steps or math.ceil(args.max_tokens / tokens_per_step)
+
+    data_note = None
+    if explicit_max_steps:
+        max_steps = args.max_steps
+    elif ckpt and "max_steps" in ckpt:
+        max_steps = ckpt["max_steps"]
+    elif stream:
+        max_steps = int(args.max_tokens // tokens_per_step)
+    else:
+        max_steps = math.ceil(args.max_tokens / tokens_per_step)
+    if stream:
+        seqs, source = available_sequences(local_data, remote, T)
+        data_note = f"data: {seqs:,} sequences of {T} tokens available ({source})"
+        fixed = ckpt and "max_steps" in ckpt and not explicit_max_steps
+        if not fixed and seqs // global_seqs < max_steps:
+            data_note += f"; max_steps lowered from {max_steps:,} to {seqs // global_seqs:,} to fit the data"
+            max_steps = seqs // global_seqs
     schedule = WSDSchedule.from_fraction(args.lr, args.warmup_steps, max_steps, args.decay_frac, args.final_lr)
 
     model = GPT(cfg).to(device)
     optimizer = model.configure_optimizer(args.lr, args.weight_decay, (args.beta1, args.beta2), device)
     scaler = torch.amp.GradScaler(device, enabled=use_fp16)
-    train_loader = ShardLoader(train_files, micro, T, seed=args.seed)
-    val_loader = ShardLoader(val_files, args.eval_batch_size, T, shuffle=False)
+    chars_per_token = None
+    if stream:
+        train_loader = ShardStream(local_data, remote, "train", micro, T, seed=args.seed,
+                                   wait_timeout=args.data_wait_timeout)
+        val_loader = ShardStream(local_data, remote, "val", args.eval_batch_size, T, shuffle=False,
+                                 delete_used=False, wait_timeout=args.data_wait_timeout)
+        val_state = read_json(state_path(remote or local_data, "val")) or read_json(state_path(local_data, "val"))
+        if not val_state or not val_state["done"]:
+            raise SystemExit("the validation split is not prepared yet: run the prepare command first")
+        chars_per_token = val_state["chars"] / val_state["tokens"]
+        val_seqs = sum((r["tokens"] - 1) // T for r in val_state["shards"])
+        train_tokens = seqs * T
+    else:
+        train_loader = ShardLoader(train_files, micro, T, seed=args.seed)
+        val_loader = ShardLoader(val_files, args.eval_batch_size, T, shuffle=False)
+        train_tokens = train_loader.total_tokens
 
     step, train_time = 0, 0.0
     if ckpt:
@@ -335,7 +475,6 @@ def main(argv=None):
         train_loader.load_state_dict(ckpt["train_loader"])
         set_rng_state(ckpt["rng"])
         step, train_time = ckpt["step"], ckpt["train_time"]
-        old = ckpt["train_config"]
         changed = {k: (old.get(k), v) for k, v in vars(args).items()
                    if k in ("batch_tokens", "lr", "warmup_steps", "decay_frac", "max_tokens", "max_steps",
                             "weight_decay", "seed") and old.get(k) != v}
@@ -352,20 +491,31 @@ def main(argv=None):
           f"device: {dev['name']} | dtype: {str(dtype).removeprefix('torch.')} | peak: unknown (MFU not reported)")
     print(f"model: {n_params / 1e6:.1f}M params | vocab {cfg.vocab_size}"
           + (f" (real {cfg.real_vocab_size})" if cfg.padded else "") + f" | ctx {T}")
+    if data_note:
+        print(data_note)
     print(f"batch: {tokens_per_step:,} tokens = {micro} x {T} x {accum} accum | "
           f"steps: {max_steps} ({max_steps * tokens_per_step / 1e9:.3f}B tokens, "
-          f"{max_steps * tokens_per_step / train_loader.total_tokens:.2f} epochs)")
+          f"{max_steps * tokens_per_step / train_tokens:.2f} epochs)")
     print(f"schedule: warmup {schedule.warmup_steps}, constant until {schedule.decay_start}, "
           f"linear decay to {schedule.final_lr} at {max_steps}")
     (run_dir / "config.json").write_text(json.dumps(
         {"model": cfg.to_dict(), "train": vars(args), "micro_batch": micro, "grad_accum": accum,
-         "max_steps": max_steps, "decay_start": schedule.decay_start, "device": dev["name"]}, indent=2))
+         "max_steps": max_steps, "decay_start": schedule.decay_start, "device": dev["name"],
+         "chars_per_token": chars_per_token}, indent=2))
 
     resumed_at = step if step > 0 else None
     train_log = CSVLog(run_dir / "train.csv",
                        ["step", "tokens", "loss", "lr", "grad_norm", "tok_per_s", "mfu", "elapsed_s"], resumed_at)
-    val_log = CSVLog(run_dir / "val.csv", ["step", "tokens", "val_loss", "elapsed_s"], resumed_at)
+    val_log = CSVLog(run_dir / "val.csv", ["step", "tokens", "val_loss", "bpc", "elapsed_s"], resumed_at)
     samples_path = run_dir / "samples.txt"
+    hs_all = hs_subset = hs_log = None
+    if args.hellaswag_every:
+        import hellaswag
+        hs_all = hellaswag.load(args.hellaswag_file or hellaswag.download(args.data_dir))
+        hs_subset = [hs_all[i] for i in hellaswag.fixed_subset(len(hs_all), args.hellaswag_subset)]
+        hs_log = CSVLog(run_dir / "hellaswag.csv", ["step", "tokens", "n", "acc", "acc_norm", "elapsed_s"],
+                        resumed_at)
+    writer = CheckpointWriter(run_dir, args.local_ckpt_dir, args.keep_last)
 
     try:
         compiled, is_compiled = try_compile(model, (micro, T), device, amp,
@@ -376,38 +526,54 @@ def main(argv=None):
     print(f"torch.compile: {'on' if is_compiled else 'off'}")
     params = [p for p in model.parameters()]
 
-    def checkpoint(permanent=False):
+    def checkpoint(kind="regular"):
         t0 = time.time()
         state = {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
                  "step": step, "train_loader": train_loader.state_dict(), "rng": rng_state(),
                  "model_config": cfg.to_dict(), "train_config": vars(args), "train_time": train_time,
-                 "tokens": step * tokens_per_step, "device": dev["name"], "micro_batch": micro}
-        path = save_checkpoint(run_dir, state, permanent, args.keep_last)
-        print(f"saved {path.name} in {time.time() - t0:.1f}s")
+                 "tokens": step * tokens_per_step, "device": dev["name"], "micro_batch": micro,
+                 "max_steps": max_steps}
+        name = writer.save(state, kind)
+        print(f"saved {name} in {time.time() - t0:.1f}s")
         return time.time() - t0
 
     def snapshot():
         t0 = time.time()
-        path = save_snapshot(run_dir, {"model": model.state_dict(), "step": step, "model_config": cfg.to_dict(),
-                                       "train_config": vars(args), "tokens": step * tokens_per_step})
-        print(f"saved {path.name} in {time.time() - t0:.1f}s")
+        weights = model.state_dict()
+        if args.snapshot_dtype == "bfloat16":
+            weights = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in weights.items()}
+            weights["lm_head.weight"] = weights["tok_emb.weight"]
+        name = writer.save({"model": weights, "step": step, "model_config": cfg.to_dict(),
+                            "train_config": vars(args), "tokens": step * tokens_per_step}, "snapshot")
+        print(f"saved {name} in {time.time() - t0:.1f}s")
         return time.time() - t0
 
     def run_eval():
         t0 = time.time()
         val_loss = evaluate(model, val_loader, args.eval_batches, device, amp)
-        texts = generate_samples(model, tok, args.sample_prompt, args.samples, args.sample_tokens,
-                                 args.temperature, args.top_k, device, amp, seed=args.seed + step)
+        texts = []
+        for i, prompt in enumerate(args.sample_prompt):
+            texts += generate_samples(model, tok, prompt, args.samples, args.sample_tokens, args.temperature,
+                                      args.top_k, device, amp, seed=args.seed + step + 1000 * i)
+        bpc = bits_per_char(val_loss, chars_per_token)
         val_log.write({"step": step, "tokens": step * tokens_per_step, "val_loss": f"{val_loss:.5f}",
-                       "elapsed_s": f"{train_time:.1f}"})
+                       "bpc": f"{bpc:.5f}" if chars_per_token else "", "elapsed_s": f"{train_time:.1f}"})
         with samples_path.open("a") as f:
             f.write(f"=== step {step} | val loss {val_loss:.4f}\n" + "\n---\n".join(texts) + "\n\n")
-        print(f"step {step} | val loss {val_loss:.4f}")
+        print(f"step {step} | val loss {val_loss:.4f}" + (f" | {bpc:.4f} bits/char" if chars_per_token else ""))
         for i, text in enumerate(texts):
             print(f"  sample {i + 1}: {text[:400]!r}")
         return time.time() - t0
 
-    step_times, eval_times = [], []
+    def run_hellaswag(examples):
+        t0 = time.time()
+        r = hellaswag.evaluate(model, tok, examples, device, amp, args.hellaswag_batch)
+        hs_log.write({"step": step, "tokens": step * tokens_per_step, "n": r["n"], "acc": f"{r['acc']:.5f}",
+                      "acc_norm": f"{r['acc_norm']:.5f}", "elapsed_s": f"{train_time:.1f}"})
+        print(f"step {step} | HellaSwag ({r['n']:,} examples) acc {r['acc']:.4f} | acc_norm {r['acc_norm']:.4f}")
+        return r, time.time() - t0
+
+    step_times, eval_times, hs_times = [], [], []
     last_ckpt = time.time()
     t_interval, interval_steps, paused = time.time(), 0, 0.0
     loss_acc = torch.zeros((), device=device)
@@ -459,8 +625,23 @@ def main(argv=None):
             e = run_eval()
             eval_times.append(e)
             extra += e
+        if hs_log and step < max_steps and step % args.hellaswag_every == 0:
+            _, e = run_hellaswag(hs_subset)
+            hs_times.append(e)
+            extra += e
+        if step == max_steps and stream:
+            t0 = time.time()
+            full_loss = evaluate(model, val_loader, val_seqs // args.eval_batch_size, device, amp)
+            final = {"step": step, "tokens": step * tokens_per_step, "val_loss_full": full_loss,
+                     "val_sequences": val_seqs // args.eval_batch_size * args.eval_batch_size,
+                     "chars_per_token": chars_per_token, "bpc_full": bits_per_char(full_loss, chars_per_token)}
+            print(f"full validation set: loss {full_loss:.4f} | {final['bpc_full']:.4f} bits/char")
+            if hs_log:
+                final["hellaswag"], _ = run_hellaswag(hs_all)
+            (run_dir / "final.json").write_text(json.dumps(final, indent=2))
+            extra += time.time() - t0
         if step == schedule.decay_start and schedule.decay_start < max_steps:
-            extra += checkpoint(permanent=True)
+            extra += checkpoint("decay")
         if args.keep_every and step % args.keep_every == 0:
             extra += snapshot()
         halt = args.halt_at_step is not None and step >= args.halt_at_step
@@ -472,18 +653,33 @@ def main(argv=None):
             print(f"halted at step {step} as requested")
             break
 
+    t0 = time.time()
+    writer.close()
+    if args.local_ckpt_dir:
+        print(f"checkpoints copied to {run_dir} (waited {time.time() - t0:.0f}s at the end, "
+              f"{writer.copy_s:.0f}s of copying in the background)")
     if step_times:
-        target_tokens = args.estimate_tokens or args.max_tokens
-        target_steps = math.ceil(target_tokens / tokens_per_step)
+        if args.estimate_tokens or not stream:
+            target_tokens = args.estimate_tokens or args.max_tokens
+            target_steps = math.ceil(target_tokens / tokens_per_step)
+        else:
+            target_steps = max_steps
+            target_tokens = max_steps * tokens_per_step
         st = statistics.median(step_times)
         ev = statistics.median(eval_times) if eval_times else 0.0
+        hs = statistics.median(hs_times) if hs_times else 0.0
         n_evals = target_steps // args.eval_interval
-        total = target_steps * st + n_evals * ev
+        n_hs = target_steps // args.hellaswag_every if args.hellaswag_every else 0
+        total = target_steps * st + n_evals * ev + n_hs * hs
         print(f"steady state: {st:.3f}s/step, {tokens_per_step / st / 1e3:.0f}k tok/s"
               + (f", mfu {model.estimate_mfu(tokens_per_step / st, dev['peak']):.1%}" if dev["peak"] else ""))
         print(f"estimated duration for {target_tokens / 1e9:.2f}B tokens ({target_steps} steps) on {dev['name']}: "
               f"{format_duration(total)} (training {format_duration(target_steps * st)} + "
-              f"{n_evals} evals x {ev:.1f}s), plus checkpoints and compilation")
+              f"{n_evals} evals x {ev:.1f}s" + (f" + {n_hs} HellaSwag x {hs:.1f}s" if n_hs else "")
+              + "), plus checkpoints and compilation")
+    if writer.freed:
+        print(f"reminder: {writer.freed / 1e9:.1f} GB of rotated checkpoints were deleted from {run_dir}; on Google "
+              "Drive they stay in the trash and count against the quota until the trash is emptied")
     try:
         from plot import plot_run
         plot_run(run_dir, run_dir / "curves.png")
