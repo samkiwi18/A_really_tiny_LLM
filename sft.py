@@ -2,7 +2,6 @@
 import argparse
 import json
 import math
-import os
 import random
 import shutil
 import statistics
@@ -19,7 +18,7 @@ from data import Tokenizer
 from model import GPT, ModelConfig, add_tokens
 from sft_data import SFTData, SFTLoader, epoch_batches, micro_batches, read_json, split_files
 from train import (CheckpointWriter, CSVLog, WSDSchedule, choose_micro_batch, format_duration, list_checkpoints,
-                   rng_state, set_rng_state, setup_device, try_compile)
+                   make_deterministic, rng_state, set_rng_state, setup_device, try_compile)
 
 DEFAULTS = dict(batch_size=64, epochs=2.0, lr=1e-4, warmup_frac=0.03, final_lr=0.0, seed=0, bucket=64,
                 pad_multiple=64, beta1=0.9, beta2=0.95, grad_clip=1.0)
@@ -150,8 +149,7 @@ def load_init(source):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.deterministic:
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-        torch.use_deterministic_algorithms(True, warn_only=True)
+        make_deterministic()
     dev = setup_device(args)
     device, dtype = dev["device"], dev["dtype"]
     use_fp16 = dtype == torch.float16

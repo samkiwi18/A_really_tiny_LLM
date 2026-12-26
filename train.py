@@ -219,6 +219,17 @@ def format_duration(seconds: float) -> str:
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m{seconds % 60:02d}s"
 
 
+def make_deterministic():
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.benchmark = False
+    for name in ("flash", "mem_efficient", "cudnn"):
+        enable = getattr(torch.backends.cuda, f"enable_{name}_sdp", None)
+        if enable is not None:
+            enable(False)
+    torch.backends.cuda.enable_math_sdp(True)
+
+
 def setup_device(args):
     if args.device == "cpu" or not torch.cuda.is_available():
         return dict(device="cpu", name="cpu", dtype=torch.float32, peak=None, mem=None)
@@ -361,8 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.deterministic:
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-        torch.use_deterministic_algorithms(True, warn_only=True)
+        make_deterministic()
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)

@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -170,3 +171,25 @@ def test_padded_vocabulary_trains_and_samples_real_tokens(data_dir, tmp_path, ca
     assert out.max() < vocab
     with pytest.raises(SystemExit, match="model expects"):
         main(train_args(data_dir, tmp_path / "bad", "--override", f"vocab_size={vocab + 12}"))
+
+
+def test_make_deterministic_forces_the_math_attention_backend(monkeypatch):
+    import torch
+    from train import make_deterministic
+
+    b = torch.backends.cuda
+    names = [n for n in ("flash", "mem_efficient", "cudnn", "math") if hasattr(b, f"{n}_sdp_enabled")]
+    before = {n: getattr(b, f"{n}_sdp_enabled")() for n in names}
+    algo, warn, bench = (torch.are_deterministic_algorithms_enabled(),
+                         torch.is_deterministic_algorithms_warn_only_enabled(), torch.backends.cudnn.benchmark)
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    try:
+        make_deterministic()
+        assert {n: getattr(b, f"{n}_sdp_enabled")() for n in names} == {n: n == "math" for n in names}
+        assert torch.are_deterministic_algorithms_enabled()
+        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+    finally:
+        for n, v in before.items():
+            getattr(b, f"enable_{n}_sdp")(v)
+        torch.use_deterministic_algorithms(algo, warn_only=warn)
+        torch.backends.cudnn.benchmark = bench
