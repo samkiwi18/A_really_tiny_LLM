@@ -285,9 +285,10 @@ the Hugging Face Hub, and the tokenized shards are excluded from version control
   journal = {arXiv preprint arXiv:2305.07759},
   year    = {2023}
 }
-@misc{penedo2024fineweb,
+@inproceedings{penedo2024fineweb,
   title         = {The FineWeb Datasets: Decanting the Web for the Finest Text Data at Scale},
-  author        = {Penedo, Guilherme and others},
+  author        = {Penedo, Guilherme and Kydl{\'\i}{\v{c}}ek, Hynek and Ben Allal, Loubna and Lozhkov, Anton and Mitchell, Margaret and Raffel, Colin and von Werra, Leandro and Wolf, Thomas},
+  booktitle     = {Advances in Neural Information Processing Systems: Datasets and Benchmarks Track},
   year          = {2024},
   eprint        = {2406.17557},
   archivePrefix = {arXiv}
