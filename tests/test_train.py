@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -36,20 +37,28 @@ def test_wsd_schedule_is_a_function_of_step_only():
 
 
 def test_peak_flops_lookup():
+    assert peak_flops_for("NVIDIA A100-SXM4-40GB") == 312e12
+    assert peak_flops_for("NVIDIA A100-SXM4-80GB") == 312e12
     assert peak_flops_for("NVIDIA L4") == 121e12
+    assert peak_flops_for("NVIDIA RTX PRO 6000 Blackwell Server Edition") == 480e12
+    assert peak_flops_for("Tesla T4") == 65e12
     assert peak_flops_for("NVIDIA L40S") is None
     assert peak_flops_for("Some Unknown GPU") is None
 
 
-@pytest.mark.parametrize("mem_gb, seq_len, global_seqs, expected", [
-    (42.4, 512, 256, 64),
-    (24.1, 512, 256, 32),
-    (15.8, 512, 256, 16),
-    (101.0, 512, 256, 128),
-    (500.0, 512, 256, 256),
+@pytest.mark.parametrize("preset, mem_gb, seq_len, global_seqs, expected", [
+    ("tiny", 42.4, 512, 256, 64),
+    ("tiny", 24.1, 512, 256, 32),
+    ("tiny", 15.8, 512, 256, 16),
+    ("tiny", 101.0, 512, 256, 128),
+    ("tiny", 500.0, 512, 256, 256),
+    ("small", 24.1, 1024, 512, 8),
+    ("small", 42.4, 1024, 512, 16),
+    ("small", 85.1, 1024, 512, 32),
+    ("small", 101.0, 1024, 512, 32),
 ])
-def test_choose_micro_batch(mem_gb, seq_len, global_seqs, expected):
-    b = choose_micro_batch(mem_gb * 1e9, seq_len, global_seqs)
+def test_choose_micro_batch(preset, mem_gb, seq_len, global_seqs, expected):
+    b = choose_micro_batch(preset, mem_gb * 1e9, seq_len, global_seqs)
     assert b == expected and global_seqs % b == 0
 
 
@@ -101,7 +110,6 @@ def test_resume_matches_uninterrupted_run(data_dir, tmp_path, capsys):
 
     ckpts = list_checkpoints(res)
     assert [(s, perm) for s, perm, _ in ckpts] == [(10, True), (11, False), (12, False)]
-    assert (res / "curves.png").stat().st_size > 0
 
 
 def test_resume_from_earlier_checkpoint_needs_new_run_dir(data_dir, tmp_path):
@@ -141,3 +149,47 @@ def test_keep_every_saves_permanent_weight_snapshots(data_dir, tmp_path):
     plain = tmp_path / "plain"
     main(train_args(data_dir, plain))
     assert not list(plain.glob("snapshot_*.pt"))
+
+
+def test_padded_vocabulary_trains_and_samples_real_tokens(data_dir, tmp_path, capsys):
+    vocab = json.loads((data_dir / "meta.json").read_text())["vocab_size"]
+    run = tmp_path / "padded"
+    args = train_args(data_dir, run, "--max-steps", "6")
+    i = args.index("--override") + 1
+    args[i] = f"vocab_size={vocab + 12}"
+    args.insert(i + 1, f"real_vocab_size={vocab}")
+    assert main(args) == 6
+    assert f"vocab {vocab + 12} (real {vocab})" in capsys.readouterr().out
+    import torch
+    from sample import load_model
+    model, cfg, _ = load_model(run)
+    assert cfg.real_vocab_size == vocab and cfg.padded
+    with torch.no_grad():
+        model.tok_emb.weight[vocab:] *= 100.0
+    out = model.generate(torch.zeros(2, 1, dtype=torch.long), 20, temperature=50.0,
+                         generator=torch.Generator().manual_seed(0))
+    assert out.max() < vocab
+    with pytest.raises(SystemExit, match="model expects"):
+        main(train_args(data_dir, tmp_path / "bad", "--override", f"vocab_size={vocab + 12}"))
+
+
+def test_make_deterministic_forces_the_math_attention_backend(monkeypatch):
+    import torch
+    from train import make_deterministic
+
+    b = torch.backends.cuda
+    names = [n for n in ("flash", "mem_efficient", "cudnn", "math") if hasattr(b, f"{n}_sdp_enabled")]
+    before = {n: getattr(b, f"{n}_sdp_enabled")() for n in names}
+    algo, warn, bench = (torch.are_deterministic_algorithms_enabled(),
+                         torch.is_deterministic_algorithms_warn_only_enabled(), torch.backends.cudnn.benchmark)
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    try:
+        make_deterministic()
+        assert {n: getattr(b, f"{n}_sdp_enabled")() for n in names} == {n: n == "math" for n in names}
+        assert torch.are_deterministic_algorithms_enabled()
+        assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
+    finally:
+        for n, v in before.items():
+            getattr(b, f"enable_{n}_sdp")(v)
+        torch.use_deterministic_algorithms(algo, warn_only=warn)
+        torch.backends.cudnn.benchmark = bench

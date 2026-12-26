@@ -52,7 +52,7 @@ projection stored once), `config.json` (model configuration, step 5,341, tokens 
 From a clone of the repository, with the dependencies installed (`pip install torch -r requirements.txt`):
 
 ```bash
-curl -LO https://github.com/samkiwi18/llm/releases/download/v1.0/tinystories-30m-v1.0.zip
+curl -LO https://github.com/samkiwi18/A_really_tiny_LLM/releases/download/v1.0/tinystories-30m-v1.0.zip
 echo "b5979bb386e62f23c3edcc395928b308944a8e761a9667b29a45e1b53116e438  tinystories-30m-v1.0.zip" | sha256sum -c -
 unzip tinystories-30m-v1.0.zip
 python sample.py --ckpt tinystories-30m-v1.0 --prompt "Once upon a time" --seed 0

@@ -19,9 +19,12 @@ os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "60")
 
 DATASETS = {
-    "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text",
-                        splits={"train": "train", "val": "validation"},
+    "tinystories": dict(path="roneneldan/TinyStories", name=None, text="text", tokenizer="bpe",
+                        splits={"train": "train", "val": "validation"}, holdout_docs=None,
                         files={"train": "data/train-*.parquet", "val": "data/validation-*.parquet"}),
+    "fineweb-edu": dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", text="text", tokenizer="gpt2",
+                        splits={"train": "train", "val": "train"}, holdout_docs=10_000,
+                        files={"train": "sample/10BT/*.parquet", "val": "sample/10BT/*.parquet"}),
 }
 
 
@@ -35,21 +38,68 @@ def read_json(path: Path, default=None):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-class Tokenizer:
-    kind = "bpe"
+GPT2_PATTERN = r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 
-    def __init__(self, path: str | Path):
-        from tokenizers import Tokenizer as HFTokenizer
-        self._tok = HFTokenizer.from_file(str(path))
-        self.eot_id = self._tok.token_to_id(EOT)
-        self.vocab_size = self._tok.get_vocab_size()
+
+OFFLINE_MINI_VOCAB = 512
+
+
+def gpt2_encoding():
+    """The GPT-2 encoding. For tests, LLM_OFFLINE_GPT2=1 gives an offline stand-in with the same number of ids and
+    the same EOT id, and LLM_OFFLINE_GPT2=mini a stand-in with a vocabulary of OFFLINE_MINI_VOCAB ids."""
+    import tiktoken
+    mode = os.environ.get("LLM_OFFLINE_GPT2")
+    if not mode:
+        return tiktoken.get_encoding("gpt2")
+    ranks = {bytes([i]): i for i in range(256)}
+    if mode == "mini":
+        n_vocab = OFFLINE_MINI_VOCAB
+        chars = b" etaoinshrdlucmfwypvbgkjqxz.,"
+        pairs = (bytes([a, b]) for a in chars for b in chars)
+    else:
+        n_vocab = 50257
+        pairs = (bytes([a, b]) for a in range(256) for b in range(256))
+    ranks.update((pair, 256 + i) for i, pair in zip(range(n_vocab - 1 - 256), pairs))
+    return tiktoken.Encoding(f"gpt2-offline-{mode}", pat_str=GPT2_PATTERN, mergeable_ranks=ranks,
+                             special_tokens={EOT: n_vocab - 1})
+
+
+class Tokenizer:
+    def __init__(self, kind: str, path: str | Path | None = None, special: dict[int, str] | None = None):
+        self.kind = kind
+        self.special = dict(special or {})
+        self.chat = None
+        if kind == "gpt2":
+            self._enc = gpt2_encoding()
+            self.eot_id = self._enc.eot_token
+            self.vocab_size = self._enc.n_vocab
+        elif kind == "bpe":
+            from tokenizers import Tokenizer as HFTokenizer
+            self._tok = HFTokenizer.from_file(str(path))
+            self.eot_id = self._tok.token_to_id(EOT)
+            self.vocab_size = self._tok.get_vocab_size()
+        else:
+            raise ValueError(f"unknown tokenizer kind {kind!r}")
 
     @classmethod
     def from_data_dir(cls, data_dir: str | Path) -> "Tokenizer":
-        return cls(Path(data_dir) / "tokenizer.json")
+        data_dir = Path(data_dir)
+        meta = read_json(data_dir / "meta.json") or {}
+        kind = meta.get("tokenizer", "bpe")
+        return cls.from_meta(meta, data_dir / "tokenizer.json" if kind == "bpe" else None)
 
-    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+    @classmethod
+    def from_meta(cls, meta: dict, path: str | Path | None = None) -> "Tokenizer":
+        from chat import ChatFormat
+        chat = ChatFormat.from_meta(meta)
+        tok = cls(meta.get("tokenizer", "bpe"), path, chat.special if chat else None)
+        tok.chat = chat
+        return tok
+
+    def encode_batch(self, texts: list[str], num_threads: int | None = None) -> list[list[int]]:
         texts = [t.replace(EOT, "") for t in texts]
+        if self.kind == "gpt2":
+            return self._enc.encode_ordinary_batch(texts, num_threads=num_threads or os.cpu_count() or 1)
         return [e.ids for e in self._tok.encode_batch(texts, add_special_tokens=False)]
 
     def encode(self, text: str) -> list[int]:
@@ -57,6 +107,23 @@ class Tokenizer:
 
     def decode(self, ids) -> str:
         ids = [int(i) for i in ids]
+        if self.special:
+            parts, run = [], []
+            for i in ids + [None]:
+                if i is None or i in self.special:
+                    if run:
+                        parts.append(self._decode_plain(run))
+                        run = []
+                    if i is not None:
+                        parts.append(self.special[i])
+                else:
+                    run.append(i)
+            return "".join(parts)
+        return self._decode_plain(ids)
+
+    def _decode_plain(self, ids: list[int]) -> str:
+        if self.kind == "gpt2":
+            return self._enc.decode([i for i in ids if i < self.vocab_size])
         return self._tok.decode(ids, skip_special_tokens=False)
 
 
@@ -74,7 +141,17 @@ def train_bpe(texts, vocab_size: int, out_path: str | Path, length: int | None =
     )
     tok.train_from_iterator(texts, trainer=trainer, length=length)
     tok.save(str(out_path))
-    return Tokenizer(out_path)
+    return Tokenizer("bpe", out_path)
+
+
+def split_range(spec: dict, split: str, max_docs: int | None) -> tuple[int, int | None]:
+    holdout = spec["holdout_docs"]
+    offset, limit = 0, None
+    if holdout is not None:
+        offset, limit = (0, holdout) if split == "val" else (holdout, None)
+    if max_docs is not None:
+        limit = max_docs if limit is None else min(limit, max_docs)
+    return offset, limit
 
 
 def hub_files(spec: dict, split: str) -> list[str]:
@@ -149,11 +226,13 @@ def iter_docs(dataset: str, split: str, start: int = 0, max_docs: int | None = N
               source: str = "auto", timeout: float | None = READ_TIMEOUT):
     """Documents of a split. Bounded reads download whole parquet files; unbounded ones stream."""
     spec = DATASETS[dataset]
-    limit = None if max_docs is None else max(0, max_docs - start)
+    offset, limit = split_range(spec, split, max_docs)
+    if limit is not None:
+        limit = max(0, limit - start)
     if source == "auto":
         source = "stream" if limit is None else "parquet"
     reader = iter_parquet if source == "parquet" else iter_stream
-    yield from with_timeout(reader(spec, split, start, limit), timeout)
+    yield from with_timeout(reader(spec, split, offset + start, limit), timeout)
 
 
 def batched(iterable, n: int):
@@ -303,7 +382,7 @@ def cmd_tokenizer(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if (out / "tokenizer.json").exists() and not args.force:
-        tok = Tokenizer(out / "tokenizer.json")
+        tok = Tokenizer("bpe", out / "tokenizer.json")
         print(f"{out / 'tokenizer.json'} already exists ({tok.vocab_size} tokens), keeping it; use --force to retrain")
         return
     if args.force and shard_files(out, "train") + shard_files(out, "val"):
@@ -321,12 +400,75 @@ def cmd_tokenizer(args):
     print(f"{len(ids)} tokens: {[tok.decode([i]) for i in ids]}")
 
 
+def run_census(out: Path, copies=()) -> dict:
+    import fineweb
+    census = read_json(out / "census.json")
+    if census is None:
+        t0 = time.time()
+        census = fineweb.census()
+        print(f"census from the token_count column in {time.time() - t0:.0f}s ({census['files']} files)")
+    print(f"census (token_count + one {EOT} per document): "
+          f"train {census['train']['docs']:,} documents, {census['train']['tokens']:,} tokens; "
+          f"validation (held out) {census['val']['docs']:,} documents, {census['val']['tokens']:,} tokens")
+    for d in (out, *copies):
+        Path(d).mkdir(parents=True, exist_ok=True)
+        write_json(Path(d) / "census.json", census)
+    return census
+
+
+def cmd_census(args):
+    run_census(Path(args.dir))
+
+
+def cmd_check_fineweb(args):
+    import fineweb
+    fineweb.check_subset(args.docs, args.examples)
+
+
+def cmd_prepare_fineweb(args):
+    import fineweb
+    import space
+    local, drive = Path(args.out), Path(args.drive) if args.drive else None
+    if args.run_dir:
+        space.check(drive or local, args.run_dir, local, args.max_tokens, args.model, args.batch_tokens,
+                    args.keep_every)
+    gpt2 = Tokenizer("gpt2")
+    meta = {"dataset": args.dataset, "tokenizer": "gpt2", "vocab_size": gpt2.vocab_size, "eot_id": gpt2.eot_id,
+            "dtype": "uint16",
+            "shard_tokens": args.shard_tokens, "max_tokens": int(args.max_tokens),
+            "holdout_docs": DATASETS[args.dataset]["holdout_docs"]}
+    for d in filter(None, (local, drive)):
+        d.mkdir(parents=True, exist_ok=True)
+        old = read_json(d / "meta.json")
+        if old and any(old.get(k) != meta[k] for k in ("dataset", "tokenizer", "shard_tokens", "holdout_docs")):
+            raise SystemExit(f"{d} already holds data prepared with different settings: {old}")
+        write_json(d / "meta.json", meta)
+    census = run_census(drive or local, [local])
+    if census["train"]["tokens"] < args.max_tokens:
+        print(f"the dataset holds about {census['train']['tokens']:,} training tokens, below the budget of "
+              f"{int(args.max_tokens):,}: preparation will stop when the data runs out")
+    for split in args.splits:
+        for attempt in range(args.retries + 1):
+            try:
+                fineweb.prepare(local, drive, split, args.max_tokens if split == "train" else None,
+                                args.shard_tokens, args.workers, args.download_dir)
+                break
+            except Exception as e:
+                if attempt == args.retries:
+                    raise
+                print(f"[{split}] error: {e!r}; resuming in 30s ({attempt + 1}/{args.retries})")
+                time.sleep(30)
+    cmd_info(argparse.Namespace(dir=drive or local))
+
+
 def cmd_prepare(args):
+    if DATASETS[args.dataset]["tokenizer"] == "gpt2":
+        return cmd_prepare_fineweb(args)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     if not (out / "tokenizer.json").exists():
         raise SystemExit(f"missing {out / 'tokenizer.json'}: run the tokenizer command first")
-    tok = Tokenizer(out / "tokenizer.json")
+    tok = Tokenizer("bpe", out / "tokenizer.json")
     meta = {"dataset": args.dataset, "tokenizer": tok.kind, "vocab_size": tok.vocab_size, "eot_id": tok.eot_id,
             "dtype": "uint16", "shard_tokens": args.shard_tokens, "max_docs": args.max_docs}
     old = read_json(out / "meta.json")
@@ -366,9 +508,23 @@ def cmd_info(args):
         if not state:
             continue
         tokens = sum(s["tokens"] for s in state["shards"])
-        docs = state["docs_done"]
-        print(f"{split}: {len(state['shards'])} shards, {docs:,} docs, {tokens:,} tokens "
-              f"({tokens / max(docs, 1):.1f} tokens/doc), complete={state['done']}")
+        docs = state["docs_done"] if "docs_done" in state else state["docs"]
+        line = (f"{split}: {len(state['shards'])} shards, {docs:,} docs, {tokens:,} tokens "
+                f"({tokens / max(docs, 1):.1f} tokens/doc")
+        if state.get("chars"):
+            line += f", {state['chars'] / max(tokens, 1):.3f} chars/token"
+        print(line + f"), complete={state['done']}")
+        census = read_json(d / "census.json")
+        if census and state["done"]:
+            c = census[split]["tokens"]
+            print(f"  census {c:,} tokens vs actual {tokens:,}: difference {tokens - c:+,} ({(tokens - c) / c:+.4%})"
+                  + ("" if state.get("exhausted", True) else " (preparation stopped at the budget)"))
+        for i, ses in enumerate(state.get("sessions", [])):
+            print(f"  session {i + 1}: {ses['tokens']:,} tokens in {ses['seconds']:.0f}s "
+                  f"({ses['tokens'] / max(ses['seconds'], 1e-9) / 1e6:.2f}M tok/s, {ses['workers']} workers, "
+                  f"{ses.get('download_wait_s', 0):.0f}s waiting for downloads"
+                  + (f", {ses['copied_gb']:.2f} GB copied to Drive in {ses['copy_s']:.0f}s" if "copy_s" in ses
+                     else "") + ")")
     files = shard_files(d, "val") or shard_files(d, "train")
     if files and meta:
         tok = Tokenizer.from_data_dir(d)
@@ -435,8 +591,26 @@ def main():
     r.add_argument("--shard-tokens", type=int, default=SHARD_TOKENS)
     r.add_argument("--batch-docs", type=int, default=1024)
     r.add_argument("--retries", type=int, default=5)
+    r.add_argument("--drive", default=None, help="fineweb-edu: copy each shard to this directory (Google Drive)")
+    r.add_argument("--max-tokens", type=float, default=10e9, help="fineweb-edu: training tokens to prepare")
+    r.add_argument("--workers", type=int, default=None, help="fineweb-edu: tokenizer processes (default: all cores)")
+    r.add_argument("--download-dir", default=None, help="fineweb-edu: where parquet files are downloaded")
+    r.add_argument("--run-dir", default=None,
+                   help="fineweb-edu: training run directory; checks the disk space for the whole run first")
+    r.add_argument("--model", default="small", help="fineweb-edu: model preset for the space check")
+    r.add_argument("--batch-tokens", type=int, default=524_288)
+    r.add_argument("--keep-every", type=int, default=1000)
     add_source_args(r)
     r.set_defaults(fn=cmd_prepare)
+
+    n = sub.add_parser("census", help="fineweb-edu: token counts per split from the token_count column")
+    n.add_argument("--dir", required=True)
+    n.set_defaults(fn=cmd_census)
+
+    f = sub.add_parser("check-fineweb", help="fineweb-edu: tokenize the first documents and compare with token_count")
+    f.add_argument("--docs", type=int, default=1000)
+    f.add_argument("--examples", type=int, default=2)
+    f.set_defaults(fn=cmd_check_fineweb)
 
     s = sub.add_parser("stage", help="copy shards from Drive to local disk")
     s.add_argument("--src", required=True)

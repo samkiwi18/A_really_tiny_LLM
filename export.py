@@ -23,9 +23,15 @@ def export(source, data_dir, out_dir) -> Path:
     config = {"architecture": "GPT", "model": cfg.to_dict(), "tied_embeddings": True,
               "step": info["step"], "tokens": info["tokens"], "source": info["name"],
               "tokenizer": meta["tokenizer"], "eot_id": meta["eot_id"]}
+    if meta.get("chat"):
+        config["chat"] = meta["chat"]
+        meta = {k: meta[k] for k in ("dataset", "tokenizer", "vocab_size", "eot_id", "chat", "block_size")
+                if k in meta}
     (out / "config.json").write_text(json.dumps(config, indent=2))
     for name in TOKENIZER_FILES:
-        if (data_dir / name).exists():
+        if name == "meta.json" and config.get("chat"):
+            (out / name).write_text(json.dumps(meta, indent=2))
+        elif (data_dir / name).exists():
             shutil.copyfile(data_dir / name, out / name)
     size = (out / "model.safetensors").stat().st_size
     print(f"exported {info['name']} (step {info['step']}) to {out}: model.safetensors {size / 1e6:.1f} MB, "
