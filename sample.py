@@ -7,9 +7,10 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 from data import Tokenizer
-from model import GPT, ModelConfig
+from model import GPT, ModelConfig, mask_padded_vocab
 from train import list_checkpoints
 
 
@@ -21,6 +22,9 @@ class Settings:
     top_p: float | None = None
     num_samples: int = 1
     seed: int = 1337
+    best_of: int = 1
+    show_candidates: bool = False
+    lens: int = 0
 
     def describe(self) -> str:
         return " | ".join(f"{f.name}={getattr(self, f.name)}" for f in fields(self))
@@ -106,8 +110,17 @@ def generate_one(model, tok: Tokenizer, prompt: str, s: Settings, generator, dev
 
 def generate_from(model, tok: Tokenizer, prefix: list[int], s: Settings, generator, device: str, dtype=None,
                   out=None, stop: set[int] | None = None) -> list[int]:
-    """New token ids after `prefix`, up to the first stop token (default: <|endoftext|>), which is not included."""
+    """New token ids after `prefix`, up to the first stop token (default: <|endoftext|>), which is not included.
+    With s.best_of > 1, the candidate with the highest mean log-probability (see best_of_n)."""
     stop = {tok.eot_id} if stop is None else stop
+    if s.best_of > 1:
+        return best_of_n(model, tok, prefix, s, generator, device, dtype, out, stop)
+    return sample_candidate(model, tok, prefix, s, generator, device, dtype, out, stop)[0]
+
+
+def sample_candidate(model, tok: Tokenizer, prefix: list[int], s: Settings, generator, device: str, dtype,
+                     out, stop: set[int]) -> tuple[list[int], int | None]:
+    """New token ids after `prefix` and the stop token that ended them (None if max_new_tokens was reached)."""
     idx = torch.tensor([prefix], dtype=torch.long, device=device)
     amp = torch.autocast(device_type="cuda", dtype=dtype) if dtype is not None else nullcontext()
     printer = StreamPrinter(tok, out) if out is not None else None
@@ -117,19 +130,65 @@ def generate_from(model, tok: Tokenizer, prefix: list[int], s: Settings, generat
                                        top_p=s.top_p, generator=generator):
             t = int(t[0, 0])
             if t in stop:
+                end = t
                 break
             new.append(t)
             if printer:
                 printer.update(new)
+        else:
+            end = None
     if printer:
         printer.update(new, final=True)
-    return new
+    return new, end
+
+
+@torch.no_grad()
+def score_candidate(model, prefix: list[int], new: list[int], end: int | None, device: str, dtype=None) -> float:
+    """Mean log-probability of `new`, and of the stop token `end` if given, after `prefix`, at temperature 1 with no
+    top-k or top-p filtering. Only the last block_size + 1 tokens are used as context."""
+    targets = new + ([end] if end is not None else [])
+    if not targets:
+        return float("-inf")
+    seq = (prefix + targets)[-(model.cfg.block_size + 1):]
+    n = min(len(targets), len(seq) - 1)
+    amp = torch.autocast(device_type="cuda", dtype=dtype) if dtype is not None else nullcontext()
+    with amp:
+        logits, _ = model(torch.tensor([seq[:-1]], dtype=torch.long, device=device))
+    logits = mask_padded_vocab(logits[0, -n:].float(), model.cfg.real_vocab_size)
+    logp = F.log_softmax(logits, dim=-1)
+    target = torch.tensor(seq[-n:], dtype=torch.long, device=device)
+    return logp.gather(1, target[:, None]).mean().item()
+
+
+def best_of_n(model, tok: Tokenizer, prefix: list[int], s: Settings, generator, device: str, dtype=None, out=None,
+              stop: set[int] | None = None, candidates: list | None = None) -> list[int]:
+    """Sample s.best_of candidates one after the other and return the one with the highest mean log-probability
+    (score_candidate); ties go to the first. The chosen candidate is written to `out` once it is known, after all
+    candidates with their scores if s.show_candidates. `candidates`, if given, receives (ids, end, score) tuples."""
+    stop = {tok.eot_id} if stop is None else stop
+    found = []
+    for _ in range(s.best_of):
+        new, end = sample_candidate(model, tok, prefix, s, generator, device, dtype, None, stop)
+        found.append((new, end, score_candidate(model, prefix, new, end, device, dtype)))
+    best = max(range(len(found)), key=lambda i: (found[i][2], -i))
+    if candidates is not None:
+        candidates.extend(found)
+    if out is not None:
+        if s.show_candidates:
+            for i, (new, _, score) in enumerate(found):
+                mark = " (chosen)" if i == best else ""
+                out.write(f"\n[candidate {i + 1}/{len(found)}, score {score:.3f}{mark}] {tok.decode(new)}")
+            out.write("\n[chosen]\n")
+        out.write(tok.decode(found[best][0]))
+        out.flush()
+    return found[best][0]
 
 
 def chat_reply(model, tok: Tokenizer, messages: list[dict], s: Settings, generator, device: str, dtype=None,
-               out=None) -> tuple[str, list[dict]]:
+               out=None, ids: dict | None = None) -> tuple[str, list[dict]]:
     """The next assistant message, and the conversation it answers after dropping the oldest exchanges that do not
-    fit in the context together with room for the reply."""
+    fit in the context together with room for the reply. `ids`, if given, receives the token ids of the prompt
+    ("prefix") and of the reply ("new")."""
     from chat import fit_context
     fmt = tok.chat
     if fmt is None:
@@ -138,8 +197,15 @@ def chat_reply(model, tok: Tokenizer, messages: list[dict], s: Settings, generat
     kept, _ = fit_context(fmt, tok, messages, block - min(s.max_new_tokens, block // 2))
     prefix = fmt.prompt(tok, kept)
     room = replace(s, max_new_tokens=min(s.max_new_tokens, block - len(prefix)))
-    ids = generate_from(model, tok, prefix, room, generator, device, dtype, out, stop=set(fmt.special) | {fmt.eot_id})
-    return tok.decode(ids), kept
+    new = generate_from(model, tok, prefix, room, generator, device, dtype, out, stop=set(fmt.special) | {fmt.eot_id})
+    if ids is not None:
+        ids.update(prefix=prefix, new=new)
+    return tok.decode(new), kept
+
+
+def write_lens(model, tok: Tokenizer, prefix: list[int], new: list[int], s: Settings, device: str, dtype, out):
+    from logit_lens import lens_table
+    out.write("\n" + lens_table(model, tok, prefix, new, s.lens, device, dtype) + "\n")
 
 
 def make_generator(device: str, seed: int) -> torch.Generator:
@@ -159,6 +225,8 @@ def run_prompt(model, tok, prompt: str, s: Settings, generator, device, dtype, o
         if not stream:
             out.write(text)
         out.write("\n")
+        if s.lens:
+            write_lens(model, tok, [tok.eot_id] + tok.encode(prompt), ids, s, device, dtype, out)
         out.flush()
         texts.append(prompt + text)
     return texts
@@ -170,6 +238,9 @@ HELP = """commands:
   :topp P|off    nucleus sampling (0 < P <= 1)
   :max N         maximum number of new tokens
   :n N           samples per prompt
+  :best N        best-of-N: sample N candidates, keep the most likely
+  :candidates on|off   also print every best-of-N candidate with its score
+  :lens on|off|N logit lens: top-1 prediction of every layer for the first N tokens (on = 8)
   :seed N        reseed the random generator
   :show          current settings
   :help          this message
@@ -192,6 +263,20 @@ def apply_command(line: str, s: Settings) -> str | None:
             return s.describe()
         if not args:
             return f":{cmd} needs a value, :help for the list"
+        if cmd == "lens":
+            value = args[0].lower()
+            if value in ("on", "off"):
+                s.lens = 8 if value == "on" else 0
+            elif value.isdigit():
+                s.lens = int(value)
+            else:
+                return ":lens takes on, off or a number of tokens"
+            return s.describe()
+        if cmd == "candidates":
+            if args[0].lower() not in ("on", "off"):
+                return ":candidates takes on or off"
+            s.show_candidates = args[0].lower() == "on"
+            return s.describe()
         if cmd in ("temp", "temperature"):
             s.temperature = float(args[0])
         elif cmd in ("topk", "top_k"):
@@ -205,6 +290,8 @@ def apply_command(line: str, s: Settings) -> str | None:
                 return "top-p must be in (0, 1]"
         elif cmd in ("max", "max_new_tokens"):
             s.max_new_tokens = int(args[0])
+        elif cmd in ("best", "best_of"):
+            s.best_of = max(1, int(args[0]))
         elif cmd == "n":
             s.num_samples = max(1, int(args[0]))
         elif cmd == "seed":
@@ -246,6 +333,9 @@ def repl(model, tok, s: Settings, device, dtype, read=input, out=sys.stdout):
 CHAT_HELP = """commands:
   :reset         clear the conversation
   :history       show the conversation
+  :best N        best-of-N: sample N candidate replies, keep the most likely
+  :candidates on|off   also print every candidate with its score
+  :lens on|off|N logit lens on the first N tokens of each reply (on = 8)
   :temp X, :topk N|off, :topp P|off, :max N, :seed N, :show, :help, :quit
 any other line is a user message; the oldest exchanges are dropped when the conversation exceeds the context"""
 
@@ -281,11 +371,14 @@ def chat_repl(model, tok, s: Settings, device, dtype, system: str | None = None,
                 msg = s.describe()
             out.write(msg + "\n")
             continue
+        if s.best_of > 1:
+            out.write(f"[sampling {s.best_of} candidates]\n")
         out.write("assistant> ")
         out.flush()
+        ids = {}
         try:
             reply, kept = chat_reply(model, tok, history + [{"role": "user", "content": line}], s, generator,
-                                     device, dtype, out=out)
+                                     device, dtype, out=out, ids=ids)
         except KeyboardInterrupt:
             out.write("\n[interrupted]\n")
             continue
@@ -297,6 +390,8 @@ def chat_repl(model, tok, s: Settings, device, dtype, system: str | None = None,
             out.write(f"\n[{dropped} oldest messages dropped to fit the context]")
         history = kept + [{"role": "assistant", "content": reply}]
         out.write("\n")
+        if s.lens:
+            write_lens(model, tok, ids["prefix"], ids["new"], s, device, dtype, out)
 
 
 def compare(sources, data_dir, prompt: str, s: Settings, device, dtype, out=sys.stdout, stream=True):
@@ -335,6 +430,11 @@ def build_parser():
     p.add_argument("--top-k", type=int, default=50, help="0 disables top-k")
     p.add_argument("--top-p", type=float, default=None)
     p.add_argument("--num-samples", type=int, default=1)
+    p.add_argument("--best-of", type=int, default=1,
+                   help="sample N candidates per reply or sample and keep the one with the highest mean log-probability")
+    p.add_argument("--show-candidates", action="store_true", help="with --best-of, print every candidate and its score")
+    p.add_argument("--lens", type=int, default=0, metavar="N",
+                   help="after each sample or reply, logit lens on its first N tokens (0: off)")
     p.add_argument("--seed", type=int, default=None, help="default: random, printed for reproducibility")
     p.add_argument("--device", default="auto", choices=["auto", "cpu"])
     p.add_argument("--no-stream", action="store_true", help="print each sample only when complete")
@@ -346,7 +446,10 @@ def main(argv=None):
     if args.top_p is not None and not 0 < args.top_p <= 1:
         raise SystemExit("--top-p must be in (0, 1]")
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little") % 2**31
-    s = Settings(args.max_new_tokens, args.temperature, args.top_k or None, args.top_p, args.num_samples, seed)
+    if args.best_of < 1:
+        raise SystemExit("--best-of must be at least 1")
+    s = Settings(args.max_new_tokens, args.temperature, args.top_k or None, args.top_p, args.num_samples, seed,
+                 args.best_of, args.show_candidates, max(0, args.lens))
     device, dtype = pick_device(args.device)
 
     if args.compare:

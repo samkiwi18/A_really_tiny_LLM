@@ -12,8 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from export import export
 from model import GPT, ModelConfig, sample_next
-from sample import (Settings, StreamPrinter, apply_command, compare, generate_one, load_model, load_tokenizer,
-                    make_generator, read_weights, repl)
+from sample import (Settings, StreamPrinter, apply_command, best_of_n, compare, generate_from, generate_one,
+                    load_model, load_tokenizer, make_generator, read_weights, repl, score_candidate)
 from test_train import data_dir, train_args
 from train import list_checkpoints, main as train_main
 
@@ -117,6 +117,16 @@ def test_commands():
     assert "invalid" in apply_command(":temp hot", s)
     assert "unknown" in apply_command(":foo 1", s)
     assert ":topp" in apply_command(":help", s)
+    apply_command(":best 4", s)
+    assert s.best_of == 4
+    apply_command(":best 0", s)
+    assert s.best_of == 1
+    apply_command(":candidates on", s)
+    assert s.show_candidates
+    assert "on or off" in apply_command(":candidates maybe", s) and s.show_candidates
+    apply_command(":candidates off", s)
+    assert not s.show_candidates
+    assert ":best" in apply_command(":help", s)
 
 
 @pytest.fixture(scope="module")
@@ -206,3 +216,75 @@ def test_package_and_load_pretrained(trained_run, data_dir, tmp_path):
     ids = generate_one(model, tok, "Once upon a time", Settings(20, 0.8, 50, None, 1, 5), make_generator("cpu", 5), "cpu")
     assert text == "Once upon a time" + tok.decode(ids)
     assert lm("Once upon a time", max_new_tokens=20, seed=5) == text
+
+
+def reference_mean_logprob(model, prefix, targets):
+    logits, _ = model(torch.tensor([(prefix + targets)[:-1]]))
+    logp = torch.log_softmax(logits[0, len(prefix) - 1:].float(), dim=-1)
+    return logp[torch.arange(len(targets)), torch.tensor(targets)].mean().item()
+
+
+def test_score_is_the_mean_log_probability():
+    model = micro_model(3)
+    prefix, new, end = [5, 9, 2], [7, 7, 30, 1], 0
+    assert score_candidate(model, prefix, new, end, "cpu") == pytest.approx(
+        reference_mean_logprob(model, prefix, new + [end]), abs=1e-5)
+    assert score_candidate(model, prefix, new, None, "cpu") == pytest.approx(
+        reference_mean_logprob(model, prefix, new), abs=1e-5)
+    assert score_candidate(model, prefix, [], None, "cpu") == float("-inf")
+    long_prefix = list(range(40))
+    score = score_candidate(model, long_prefix, [3, 4], None, "cpu")
+    window = (long_prefix + [3, 4])[-33:]
+    assert score == pytest.approx(reference_mean_logprob(model, window[:-2], [3, 4]), abs=1e-5)
+
+
+def test_best_of_one_is_unchanged(tok):
+    model = micro_model(4)
+    prefix = [tok.eot_id] + tok.encode("Once")
+    stop = {tok.eot_id}
+    a = generate_from(model, tok, prefix, Settings(max_new_tokens=20, top_k=None, seed=6), make_generator("cpu", 6),
+                      "cpu", stop=stop)
+    b = generate_from(model, tok, prefix, Settings(max_new_tokens=20, top_k=None, seed=6, best_of=1),
+                      make_generator("cpu", 6), "cpu", stop=stop)
+    assert a == b
+
+
+def test_best_of_n_picks_the_highest_score_and_is_reproducible(tok):
+    model = micro_model(5)
+    prefix = [tok.eot_id] + tok.encode("Once")
+    s = Settings(max_new_tokens=15, temperature=1.2, top_k=None, seed=8, best_of=5)
+    found = []
+    chosen = best_of_n(model, tok, prefix, s, make_generator("cpu", 8), "cpu", candidates=found)
+    assert len(found) == 5 and len({tuple(c[0]) for c in found}) > 1
+    scores = [c[2] for c in found]
+    assert chosen == found[scores.index(max(scores))][0]
+    for new, end, score in found:
+        assert score == pytest.approx(score_candidate(model, prefix, new, end, "cpu"), abs=1e-6)
+    again = generate_from(model, tok, prefix, s, make_generator("cpu", 8), "cpu")
+    assert again == chosen
+
+
+def test_best_of_n_ties_go_to_the_first(tok, monkeypatch):
+    import sample
+    model = micro_model(6)
+    prefix = [tok.eot_id]
+    monkeypatch.setattr(sample, "score_candidate", lambda *a, **k: -1.0)
+    found = []
+    chosen = best_of_n(model, tok, prefix, Settings(max_new_tokens=8, temperature=1.5, top_k=None, best_of=3),
+                       make_generator("cpu", 9), "cpu", candidates=found)
+    assert chosen == found[0][0]
+
+
+def test_best_of_n_output(tok):
+    model = micro_model(7)
+    prefix = [tok.eot_id] + tok.encode("Once")
+    s = Settings(max_new_tokens=10, top_k=None, best_of=3)
+    out = io.StringIO()
+    chosen = best_of_n(model, tok, prefix, s, make_generator("cpu", 2), "cpu", out=out)
+    assert out.getvalue() == tok.decode(chosen)
+    s.show_candidates = True
+    out = io.StringIO()
+    chosen = best_of_n(model, tok, prefix, s, make_generator("cpu", 2), "cpu", out=out)
+    text = out.getvalue()
+    assert text.count("[candidate ") == 3 and text.count("(chosen)") == 1
+    assert text.endswith("[chosen]\n" + tok.decode(chosen))

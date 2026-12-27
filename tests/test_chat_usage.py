@@ -60,6 +60,27 @@ def test_chat_repl_history_reset_and_trimming(sft_run):
     assert len(tok.chat.prompt(tok, history[:-1])) <= model.cfg.block_size - 30
 
 
+def test_chat_best_of_n(sft_run):
+    model, _, info = load_model(sft_run["run"])
+    tok = load_tokenizer(None, info)
+    fmt = tok.chat
+    messages = [{"role": "user", "content": "What is the sun?"}]
+    s = Settings(max_new_tokens=20, temperature=1.0, top_k=None, seed=3, best_of=3)
+    out = io.StringIO()
+    reply, kept = chat_reply(model, tok, messages, s, make_generator("cpu", 3), "cpu", out=out)
+    ids = generate_from(model, tok, fmt.prompt(tok, messages), s, make_generator("cpu", 3), "cpu",
+                        stop=set(fmt.special) | {fmt.eot_id})
+    assert reply == tok.decode(ids) == out.getvalue() and kept == messages
+    long = " ".join(["the quick river"] * 12)
+    lines = iter([":best 2", long, long, long, ":quit"])
+    out = io.StringIO()
+    history = chat_repl(model, tok, Settings(seed=1, max_new_tokens=30), "cpu", None,
+                        read=lambda _: next(lines), out=out)
+    assert "[sampling 2 candidates]" in out.getvalue()
+    assert "oldest messages dropped to fit the context" in out.getvalue()
+    assert len(tok.chat.prompt(tok, history[:-1])) <= model.cfg.block_size - 30
+
+
 def test_export_card_release_and_pretrained_chat(sft_run, tmp_path):
     folder = export(sft_run["run"], None, tmp_path / "export")
     meta = json.loads((folder / "meta.json").read_text())
@@ -97,3 +118,12 @@ def test_base_model_has_no_chat(sft_run, tmp_path):
         lm.chat([{"role": "user", "content": "hi"}])
     with pytest.raises(SystemExit, match="--chat needs a fine-tuned model"):
         sample_main(["--ckpt", str(base), "--chat", "--device", "cpu"])
+
+
+def test_chat_lens(sft_run):
+    model, _, info = load_model(sft_run["run"])
+    tok = load_tokenizer(None, info)
+    lines = iter([":lens 3", "What is the sun?", ":lens off", "And the moon?", ":quit"])
+    out = io.StringIO()
+    chat_repl(model, tok, Settings(seed=2, max_new_tokens=10), "cpu", None, read=lambda _: next(lines), out=out)
+    assert out.getvalue().count("logit lens: top-1 prediction of each layer") == 1

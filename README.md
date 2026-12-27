@@ -155,11 +155,28 @@ python sample.py --ckpt fineweb-edu-124m-instruct-v2.1 --chat --system "You are 
 ```
 
 Options: `--max-new-tokens` (300), `--temperature` (0.8), `--top-k` (50, `0` disables), `--top-p` (off),
-`--num-samples` (1), `--seed` (random, printed), `--device cpu`, `--no-stream`. The prompt is prefixed with
+`--num-samples` (1), `--best-of` (1), `--seed` (random, printed), `--device cpu`, `--no-stream`. The prompt is prefixed with
 `<|endoftext|>` as in training, and each sample stops at the first generated `<|endoftext|>`. In the interactive
 modes `:help` lists the commands (`:temp X`, `:topk N|off`, `:topp P|off`, `:max N`, `:seed N`, `:quit`, …). In
 `--chat` the conversation is kept between messages and, when it no longer fits in the context with room for the
 reply, the oldest exchanges are dropped (the system message is kept); `:reset` clears it and `:history` shows it.
+
+**Best-of-N.** `--best-of N` (`:best N` in the interactive modes) samples N candidates for each reply or sample and
+keeps the one with the highest mean log-probability under the model (temperature 1, no top-k or top-p, including the
+end-of-turn token when the reply finishes); ties go to the first candidate. The candidates are sampled one after the
+other, so a reply takes about N times as long and is printed only once it is chosen; `--show-candidates`
+(`:candidates on`) prints every candidate with its score. For example
+`python sample.py --ckpt fineweb-edu-124m-instruct-v2.1 --chat --best-of 4`. Ranking by mean log-probability tends to
+favour safe, generic or repetitive replies, so a higher N is not always better.
+
+**Logit lens.** `--lens N` (`:lens on`, `:lens N`, `:lens off` in the interactive modes) prints, after each reply or
+sample, a table with the top-1 prediction of every layer for its first N tokens (`on` = 8): the residual stream after
+the embedding and after each block is decoded with the final norm and the output head, and `*` marks the token that
+was generated. Because the embedding and the output head share their weights, the `emb` row mostly predicts the
+current token itself. `python logit_lens.py --ckpt fineweb-edu-124m-instruct-v2.1 --chat --prompt "What is the
+capital of France?" --plot lens.png` runs it once (greedy by default) and also saves a heatmap:
+
+![Logit lens on v2.1](docs/logit_lens_v2.1.png)
 
 ### From Python
 
@@ -180,7 +197,7 @@ print(chat.chat(messages, seed=0))
 CPU. `generate(prompt, max_new_tokens=300, temperature=0.8, top_k=50, top_p=None, seed=None)` returns the prompt
 followed by the generated text. `chat(messages, max_new_tokens=300, temperature=0.7, top_k=50, top_p=None,
 seed=None)` takes a list of `{"role": "system"|"user"|"assistant", "content": …}` messages and returns the reply;
-it is available only for the instruct model (`is_chat` is `True`).
+it is available only for the instruct model (`is_chat` is `True`). Both accept `best_of=N`, as `--best-of` above.
 
 **Requirements on CPU.** Measured on a laptop CPU: loading v2.0 or v2.1 takes about 6 s and generating 100 tokens
 about 10 s, with a peak memory of about 1.5 GB (0.7 GB for v1.0), including PyTorch itself. The GPT-2 tokenizer of
@@ -331,6 +348,7 @@ the Hugging Face Hub, and the tokenized shards are excluded from version control
 
 - `model.py` — `ModelConfig`, the `tiny` and `small` presets, the `GPT` model (KV cache, top-k/top-p sampling,
   masking of padded vocabulary rows) and `add_tokens` for the chat tokens.
+- `logit_lens.py` — logit lens: per-layer predictions as a table (used by `--lens`) or a heatmap.
 - `data.py` — byte-level BPE (v1.0), the GPT-2 tokenizer through `tiktoken`, tokenization into resumable `uint16`
   shards, staging to local disk and batch loaders with a resumable position; `fineweb.py` — parallel preparation of
   FineWeb-Edu with background copies to Drive; `space.py` — disk space check.
