@@ -229,14 +229,14 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
-                 use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None, repetion_penalty: float = 1.0):
+                 use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None, repetition_penalty: float = 1.0):
         for next_tok in self.generate_stream(idx, max_new_tokens, temperature, top_k, use_cache, generator, top_p):
             idx = torch.cat([idx, next_tok], dim=1)
         return idx
 
     @torch.no_grad()
     def generate_stream(self, idx, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
-                        use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None, repetion_penalty: float = 1.0):
+                        use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None, repetition_penalty: float = 1.0):
         block = self.cfg.block_size
         refill = max(1, block // 2)
 
