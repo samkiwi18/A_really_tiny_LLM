@@ -336,7 +336,14 @@ CHAT_HELP = """commands:
   :best N        best-of-N: sample N candidate replies, keep the most likely
   :candidates on|off   also print every candidate with its score
   :lens on|off|N logit lens on the first N tokens of each reply (on = 8)
-  :temp X, :topk N|off, :topp P|off, :max N, :seed N, :show, :help, :quit
+  :temp X
+  :topk N|off,
+  :topp P|off
+  :max N
+  :seed N
+  :show
+  :help
+  :quit
 any other line is a user message; the oldest exchanges are dropped when the conversation exceeds the context"""
 
 
