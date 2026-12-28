@@ -1,0 +1,28 @@
+{
+  "dataset": "HuggingFaceTB/smol-smoltalk",
+  "tokenizer": "gpt2",
+  "vocab_size": 50257,
+  "eot_id": 50256,
+  "chat": {
+    "tokens": {
+      "user": [
+        "<|user|>",
+        50257
+      ],
+      "assistant": [
+        "<|assistant|>",
+        50258
+      ],
+      "end": [
+        "<|end|>",
+        50259
+      ],
+      "system": [
+        "<|system|>",
+        50260
+      ]
+    },
+    "real_vocab_size": 50261
+  },
+  "block_size": 1024
+}

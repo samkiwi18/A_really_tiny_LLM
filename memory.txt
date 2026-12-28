@@ -1,0 +1,4 @@
+You are a helpful assistant. Facts about the user:
+The user's name is Samuele.
+The user studies Applied Physics in Catania.
+The user likes C++.

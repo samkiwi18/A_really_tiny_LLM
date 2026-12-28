@@ -20,6 +20,7 @@ class Settings:
     temperature: float = 0.8
     top_k: int | None = 50
     top_p: float | None = None
+    repetition_penalty: float = 1.0
     num_samples: int = 1
     seed: int = 1337
     best_of: int = 1
@@ -127,7 +128,7 @@ def sample_candidate(model, tok: Tokenizer, prefix: list[int], s: Settings, gene
     new = []
     with amp:
         for t in model.generate_stream(idx, s.max_new_tokens, temperature=s.temperature, top_k=s.top_k,
-                                       top_p=s.top_p, generator=generator):
+                                       top_p=s.top_p, repetition_penalty=s.repetition_penalty, generator=generator):
             t = int(t[0, 0])
             if t in stop:
                 end = t
@@ -236,6 +237,7 @@ HELP = """commands:
   :temp X        temperature (0 = greedy)
   :topk N|off    top-k filtering
   :topp P|off    nucleus sampling (0 < P <= 1)
+  :rep X|off     repetition penalty (>= 1.0)
   :max N         maximum number of new tokens
   :n N           samples per prompt
   :best N        best-of-N: sample N candidates, keep the most likely
@@ -288,6 +290,13 @@ def apply_command(line: str, s: Settings) -> str | None:
                 s.top_p = float(args[0])
             else:
                 return "top-p must be in (0, 1]"
+        elif cmd in ("rep", "repetition_penalty"):
+            if off:
+                s.repetition_penalty = 1.0
+            elif float(args[0]) >= 1.0:
+                s.repetition_penalty = float(args[0])
+            else:
+                return "repetition penalty must be >= 1.0"
         elif cmd in ("max", "max_new_tokens"):
             s.max_new_tokens = int(args[0])
         elif cmd in ("best", "best_of"):
@@ -339,6 +348,7 @@ CHAT_HELP = """commands:
   :temp X
   :topk N|off,
   :topp P|off
+  :rep X|off
   :max N
   :seed N
   :show
@@ -436,6 +446,7 @@ def build_parser():
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top-k", type=int, default=50, help="0 disables top-k")
     p.add_argument("--top-p", type=float, default=None)
+    p.add_argument("--repetition-penalty", type=float, default=1.0, help=">= 1.0 (1.0 disables repetition penalty)")
     p.add_argument("--num-samples", type=int, default=1)
     p.add_argument("--best-of", type=int, default=1,
                    help="sample N candidates per reply or sample and keep the one with the highest mean log-probability")
@@ -455,8 +466,10 @@ def main(argv=None):
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little") % 2**31
     if args.best_of < 1:
         raise SystemExit("--best-of must be at least 1")
-    s = Settings(args.max_new_tokens, args.temperature, args.top_k or None, args.top_p, args.num_samples, seed,
-                 args.best_of, args.show_candidates, max(0, args.lens))
+    if args.repetition_penalty < 1.0:
+        raise SystemExit("--repetition-penalty must be >= 1.0")
+    s = Settings(args.max_new_tokens, args.temperature, args.top_k or None, args.top_p, args.repetition_penalty,
+                 args.num_samples, seed, args.best_of, args.show_candidates, max(0, args.lens))
     device, dtype = pick_device(args.device)
 
     if args.compare:

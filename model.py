@@ -229,14 +229,14 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
-                 use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None):
+                 use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None, repetion_penalty: float = 1.0):
         for next_tok in self.generate_stream(idx, max_new_tokens, temperature, top_k, use_cache, generator, top_p):
             idx = torch.cat([idx, next_tok], dim=1)
         return idx
 
     @torch.no_grad()
     def generate_stream(self, idx, max_new_tokens: int, temperature: float = 1.0, top_k: int | None = None,
-                        use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None):
+                        use_cache: bool = True, generator: torch.Generator | None = None, top_p: float | None = None, repetion_penalty: float = 1.0):
         block = self.cfg.block_size
         refill = max(1, block // 2)
 
@@ -245,13 +245,14 @@ class GPT(nn.Module):
             logits, _ = self(context, cache=cache)
             return logits[:, -1], cache
 
-        def sample(logits):
+        def sample(logits,seen):
             logits = mask_padded_vocab(logits, self.cfg.real_vocab_size)
-            return sample_next(logits, temperature, top_k, generator, top_p=top_p)
+            return sample_next(logits, temperature, top_k, generator, top_p=top_p,
+                               repetition_penalty=repetition_penalty, seen=seen)
 
         logits, cache = prefill(idx[:, -block:])
         for step in range(max_new_tokens):
-            next_tok = sample(logits)
+            next_tok = sample(logits, idx[:, -block:])
             yield next_tok
             if step == max_new_tokens - 1:
                 return
@@ -286,8 +287,13 @@ def mask_padded_vocab(logits, real_vocab_size: int):
     return logits
 
 
-def sample_next(logits, temperature: float, top_k: int | None, generator=None, top_p: float | None = None):
+def sample_next(logits, temperature: float, top_k: int | None, generator=None, top_p: float | None = None,
+                repetition_penalty: float = 1.0, seen: torch.Tensor | None = None):
     logits = logits.float()
+    if repetition_penalty != 1.0 and seen is not None:
+        score = torch.gather(logits, 1, seen)
+        score = torch.where(score < 0, score * repetition_penalty, score / repetition_penalty)
+        logits = logits.scatter(1, seen, score)
     if temperature <= 0:
         return logits.argmax(dim=-1, keepdim=True)
     logits = logits / temperature
