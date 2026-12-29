@@ -1,6 +1,6 @@
 # A really tiny LLM: three small language models trained from scratch
 
-[![tests](https://github.com/samkiwi18/A_really_tiny_LLM/actions/workflows/tests.yml/badge.svg)](https://github.com/samkiwi18/A_really_tiny_LLM/actions/workflows/tests.yml)
+[![tests](https://github.com/samkiwi18/a-really-tiny-llm/actions/workflows/tests.yml/badge.svg)](https://github.com/samkiwi18/A_really_tiny_LLM/actions/workflows/tests.yml)
 
 A decoder-only Transformer written from first principles in PyTorch (no `nn.Transformer`, no pretrained
 components), trained from scratch on a single GPU, with the whole pipeline in this repository: tokenization into
@@ -10,9 +10,9 @@ written as a technical report, with its executed outputs.
 
 | Release | Model | Data | Notebook |
 |---|---|---|---|
-| [v1.0](https://github.com/samkiwi18/A_really_tiny_LLM/releases/tag/v1.0) | 30M parameters, base | TinyStories | [`notebooks/colab.ipynb`](notebooks/colab.ipynb) |
-| [v2.0](https://github.com/samkiwi18/A_really_tiny_LLM/releases/tag/v2.0) | 124M parameters (GPT-2 small size), base | FineWeb-Edu, 10B tokens | [`notebooks/small.ipynb`](notebooks/small.ipynb) |
-| [v2.1](https://github.com/samkiwi18/A_really_tiny_LLM/releases/tag/v2.1) | v2.0 fine-tuned for chat | smol-smoltalk | [`notebooks/sft.ipynb`](notebooks/sft.ipynb) |
+| [v1.0](https://github.com/samkiwi18/a-really-tiny-llm/releases/tag/v1.0) | 30M parameters, base | TinyStories | [`notebooks/colab.ipynb`](notebooks/colab.ipynb) |
+| [v2.0](https://github.com/samkiwi18/a-really-tiny-llm/releases/tag/v2.0) | 124M parameters (GPT-2 small size), base | FineWeb-Edu, 10B tokens | [`notebooks/small.ipynb`](notebooks/small.ipynb) |
+| [v2.1](https://github.com/samkiwi18/a-really-tiny-llm/releases/tag/v2.1) | v2.0 fine-tuned for chat | smol-smoltalk | [`notebooks/sft.ipynb`](notebooks/sft.ipynb) |
 
 Architecture (all three models): pre-norm residual blocks with RMSNorm, rotary position embeddings (RoPE),
 SwiGLU MLP, no biases, tied input/output embeddings, causal attention through
@@ -122,9 +122,9 @@ and not stored in git.
 
 | Release | File | Size | SHA-256 |
 |---|---|---|---|
-| v1.0 | [`tinystories-30m-v1.0.zip`](https://github.com/samkiwi18/A_really_tiny_LLM/releases/download/v1.0/tinystories-30m-v1.0.zip) | 110,917,986 bytes (105.8 MiB) | `b5979bb386e62f23c3edcc395928b308944a8e761a9667b29a45e1b53116e438` |
-| v2.0 | [`fineweb-edu-124m-v2.0.zip`](https://github.com/samkiwi18/A_really_tiny_LLM/releases/download/v2.0/fineweb-edu-124m-v2.0.zip) | 458,648,881 bytes (437.4 MiB) | `f8083790dc9159a629e2bd399ac9b2234f31d697b2b869e2db6c3b219b1cc94e` |
-| v2.1 | [`fineweb-edu-124m-instruct-v2.1.zip`](https://github.com/samkiwi18/A_really_tiny_LLM/releases/download/v2.1/fineweb-edu-124m-instruct-v2.1.zip) | 458,714,652 bytes (437.5 MiB) | `25deb0845acf6725fef68bfa99d1dbff2c226e2a0350973f7d33ecfdc0c945e3` |
+| v1.0 | [`tinystories-30m-v1.0.zip`](https://github.com/samkiwi18/a-really-tiny-llm/releases/download/v1.0/tinystories-30m-v1.0.zip) | 110,917,986 bytes (105.8 MiB) | `b5979bb386e62f23c3edcc395928b308944a8e761a9667b29a45e1b53116e438` |
+| v2.0 | [`fineweb-edu-124m-v2.0.zip`](https://github.com/samkiwi18/a-really-tiny-llm/releases/download/v2.0/fineweb-edu-124m-v2.0.zip) | 458,648,881 bytes (437.4 MiB) | `f8083790dc9159a629e2bd399ac9b2234f31d697b2b869e2db6c3b219b1cc94e` |
+| v2.1 | [`fineweb-edu-124m-instruct-v2.1.zip`](https://github.com/samkiwi18/a-really-tiny-llm/releases/download/v2.1/fineweb-edu-124m-instruct-v2.1.zip) | 458,714,652 bytes (437.5 MiB) | `25deb0845acf6725fef68bfa99d1dbff2c226e2a0350973f7d33ecfdc0c945e3` |
 
 ### Download and verify
 
@@ -132,7 +132,7 @@ From the root of a clone of this repository, with the dependencies installed (se
 [Reproducing the runs](#reproducing-the-runs)):
 
 ```bash
-BASE=https://github.com/samkiwi18/A_really_tiny_LLM/releases/download
+BASE=https://github.com/samkiwi18/a-really-tiny-llm/releases/download
 curl -LO $BASE/v1.0/tinystories-30m-v1.0.zip
 curl -LO $BASE/v2.0/fineweb-edu-124m-v2.0.zip
 curl -LO $BASE/v2.1/fineweb-edu-124m-instruct-v2.1.zip
@@ -210,7 +210,7 @@ Requirements: Python 3.10+, PyTorch 2.x and the packages in `requirements.txt`. 
 and generation also run on CPU.
 
 ```bash
-git clone https://github.com/samkiwi18/A_really_tiny_LLM.git && cd A_really_tiny_LLM
+git clone https://github.com/samkiwi18/a-really-tiny-llm.git && cd a-really-tiny-llm
 python -m venv .venv && .venv/bin/pip install torch -r requirements.txt
 source .venv/bin/activate
 ```
