@@ -61,7 +61,7 @@ The archive holds the folder `fineweb-edu-124m-instruct-v2.1/` with `model.safet
 From a clone of the repository, with the dependencies installed (`pip install torch -r requirements.txt`):
 
 ```bash
-curl -LO https://github.com/samkiwi18/A_really_tiny_LLM/releases/download/v2.1/fineweb-edu-124m-instruct-v2.1.zip
+curl -LO https://github.com/samkiwi18/a-really-tiny-llm/releases/download/v2.1/fineweb-edu-124m-instruct-v2.1.zip
 echo "25deb0845acf6725fef68bfa99d1dbff2c226e2a0350973f7d33ecfdc0c945e3  fineweb-edu-124m-instruct-v2.1.zip" | sha256sum -c -
 unzip fineweb-edu-124m-instruct-v2.1.zip
 python sample.py --ckpt fineweb-edu-124m-instruct-v2.1 --chat
