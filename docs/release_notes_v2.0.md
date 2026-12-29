@@ -58,7 +58,7 @@ output projection stored once), `config.json` (model configuration, step 18,965,
 From a clone of the repository, with the dependencies installed (`pip install torch -r requirements.txt`):
 
 ```bash
-curl -LO https://github.com/samkiwi18/A_really_tiny_LLM/releases/download/v2.0/fineweb-edu-124m-v2.0.zip
+curl -LO https://github.com/samkiwi18/a-really-tiny-llm/releases/download/v2.0/fineweb-edu-124m-v2.0.zip
 echo "f8083790dc9159a629e2bd399ac9b2234f31d697b2b869e2db6c3b219b1cc94e  fineweb-edu-124m-v2.0.zip" | sha256sum -c -
 unzip fineweb-edu-124m-v2.0.zip
 python sample.py --ckpt fineweb-edu-124m-v2.0 --prompt "Photosynthesis is" --seed 0
